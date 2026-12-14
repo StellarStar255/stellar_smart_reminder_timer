@@ -399,6 +399,14 @@ class TimerCard(QFrame):
         """Handle stop button click."""
         self.stop_clicked.emit(self.task.id)
 
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.checklist.set_card_hovered(True)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.checklist.set_card_hovered(False)
+
     def mousePressEvent(self, event):
         """Save drag start position on left click."""
         if event.button() == Qt.MouseButton.LeftButton:

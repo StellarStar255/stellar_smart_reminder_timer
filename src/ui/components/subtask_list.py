@@ -18,6 +18,11 @@ class SubtaskList(QWidget):
         self.setObjectName("subtasks")
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
+        self._hovered = False
+        # Keep the timer and adjacent rows stationary on pointer transitions.
+        policy = self.toggle.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.toggle.setSizePolicy(policy)
         self.toggle.setToolTip("展开或收起子任务，共用主任务倒计时")
         self.toggle.toggled.connect(self._expand)
 
@@ -72,6 +77,15 @@ class SubtaskList(QWidget):
             QPushButton#remove:hover {{ color: #ff453a; }}
         """)
 
+    def set_card_hovered(self, hovered: bool):
+        self._hovered = hovered
+        self._sync_toggle_visibility()
+
+    def _sync_toggle_visibility(self):
+        self.toggle.setVisible(
+            self._hovered or self.toggle.isChecked() or bool(self.task.subtasks)
+        )
+
     def _summary(self):
         items = self.task.subtasks
         arrow = "▾" if self.toggle.isChecked() else "▸"
@@ -79,6 +93,8 @@ class SubtaskList(QWidget):
             self.toggle.setText(f"{arrow} 子任务 {sum(i.done for i in items)}/{len(items)}")
         else:
             self.toggle.setText("▾ 子任务" if self.toggle.isChecked() else "＋ 子任务")
+
+        self._sync_toggle_visibility()
 
     def _expand(self, expanded):
         self.setVisible(expanded)

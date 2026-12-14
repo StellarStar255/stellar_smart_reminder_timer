@@ -172,3 +172,47 @@ class TestSubtasks(unittest.TestCase):
         self.assertTrue(self.repo.get_by_id(1).subtasks[0].done)
         window._on_card_stop(3)
         self.assertEqual(self.db.execute("SELECT SUM(elapsed_seconds) FROM task_history").fetchone()[0], 18)
+
+    def test_hover_add_only_for_empty_collapsed_checklist(self):
+        window = self.window()
+        window.resize(1100, 960)
+        for mode in ("card", "list"):
+            if window._view_mode != mode:
+                window._toggle_view_mode()
+            QTest.qWait(50)
+            card = window._timer_cards[1]
+            panel = card.checklist
+            outside = window.task_search_input
+
+            def hover(widget):
+                QTest.mouseMove(widget, widget.rect().center())
+                QTest.qWait(40)
+
+            hover(outside)
+            self.assertFalse(panel.toggle.isVisible())
+            geometry = card.geometry()
+            hover(card.name_label)
+            self.assertTrue(panel.toggle.isVisible())
+            self.assertFalse(window._timer_cards[2].checklist.toggle.isVisible())
+            hover(panel.toggle)
+            self.assertEqual(card.geometry(), geometry)
+            self.assertTrue(panel.toggle.isVisible())
+            hover(outside)
+            self.assertFalse(panel.toggle.isVisible())
+            self.assertEqual(card.geometry(), geometry)
+            hover(card.toggle_btn)
+            QTest.mouseClick(panel.toggle, Qt.MouseButton.LeftButton)
+            panel.input.setText("整理花盆")
+            hover(outside)
+            self.assertTrue(panel.input.isVisible())
+            self.assertEqual(panel.input.text(), "整理花盆")
+            QTest.keyClick(panel.input, Qt.Key.Key_Return)
+            panel.toggle.click()
+            self.assertTrue(panel.toggle.isVisible())
+            self.assertIn("0/1", panel.toggle.text())
+            panel.toggle.click()
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                panel.findChild(QPushButton, "remove").click()
+            panel.toggle.click()
+            hover(outside)
+            self.assertFalse(panel.toggle.isVisible())
