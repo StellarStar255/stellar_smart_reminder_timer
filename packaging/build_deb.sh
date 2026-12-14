@@ -49,7 +49,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libxcb-cursor0, libxkbcommon-x11-0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-xkb1, libegl1, libgl1, libfontconfig1, libdbus-1-3
-Maintainer: StellarPulse <goosehuangmatt@gmail.com>
+Maintainer: StellarPulse <17609819+StellarStar255@users.noreply.github.com>
 Description: StellarPulse smart reminder timer (星际脉动)
  Task timer with presets, categories, statistics and reminders.
 EOF
