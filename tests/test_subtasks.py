@@ -118,3 +118,57 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(restored.task.subtasks, card.task.subtasks)
         self.assertEqual(restored.task.elapsed_seconds, 18)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM task_history").fetchone()[0], 0)
+
+    def test_switch_with_draft(self):
+        window = self.window()
+        panel = window._timer_cards[1].checklist
+        panel.start_adding()
+        panel.input.setText("待确认的书目")
+        window._toggle_view_mode()
+        panel = window._timer_cards[1].checklist
+        self.assertEqual(panel.input.text(), "待确认的书目")
+        self.assertFalse(self.repo.get_by_id(1).subtasks)
+
+    def test_long_list(self):
+        window = self.window()
+        window.resize(900, 720)
+        for _ in range(2):
+            panel = window._timer_cards[1].checklist
+            panel.start_adding()
+            for index in range(24):
+                panel.input.setText(f"第{index}册 📖")
+                QTest.keyClick(panel.input, Qt.Key.Key_Return)
+            QTest.qWait(100)
+            viewport = window._main_scroll.viewport()
+            point = panel.input.mapTo(viewport, panel.input.rect().bottomLeft())
+            self.assertTrue(viewport.rect().contains(point), (point, viewport.rect()))
+            window._toggle_view_mode()
+
+    def test_finish_and_restart(self):
+        window = self.window()
+        card = window._timer_cards[1]
+        card.task.duration_seconds = 18
+        panel = card.checklist
+        panel.start_adding()
+        for name in ("选书", "编目"):
+            panel.input.setText(name)
+            QTest.keyClick(panel.input, Qt.Key.Key_Return)
+        panel.findChildren(QPushButton, "check")[0].click()
+        service = window.notification_service
+        with patch.object(service, "_start_continuous_alarm"), \
+                patch.object(service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = True
+            window._on_card_toggle(1)
+            window.timer_engine._on_tick(1)
+            dialog.return_value.exec.assert_called_once()
+        new = window._timer_cards[3]
+        self.assertEqual(new.task.status, TaskStatus.RUNNING)
+        self.assertEqual(new.toggle_btn.text(), "暂停")
+        self.assertEqual(new.task.subtasks, card.task.subtasks)
+        self.assertEqual(self.repo.get_by_id(3).subtasks, card.task.subtasks)
+        new.checklist.findChildren(QPushButton, "check")[0].click()
+        self.assertTrue(card.task.subtasks[0].done)
+        self.assertTrue(self.repo.get_by_id(1).subtasks[0].done)
+        window._on_card_stop(3)
+        self.assertEqual(self.db.execute("SELECT SUM(elapsed_seconds) FROM task_history").fetchone()[0], 18)

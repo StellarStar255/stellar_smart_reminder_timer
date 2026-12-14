@@ -1,6 +1,7 @@
 """Main application window."""
 
 import sys
+from copy import deepcopy
 from datetime import date, datetime
 from typing import Dict, Optional
 from PyQt6.QtWidgets import (
@@ -914,6 +915,7 @@ class MainWindow(QMainWindow):
                     old_cards.append(w)
 
         expanded = {card.task.id for card in old_cards if card.checklist.toggle.isChecked()}
+        drafts = {card.task.id: card.checklist.input.text() for card in old_cards}
         tasks = [card.task for card in old_cards]
         self._timer_cards.clear()
         for card in old_cards:
@@ -922,6 +924,7 @@ class MainWindow(QMainWindow):
 
         for task in tasks:
             self._create_timer_card(task)
+            self._timer_cards[task.id].checklist.input.setText(drafts[task.id])
             if task.id in expanded:
                 self._timer_cards[task.id].checklist.toggle.setChecked(True)
 
@@ -975,6 +978,7 @@ class MainWindow(QMainWindow):
         card.stop_clicked.connect(self._on_card_stop)
         card.edit_requested.connect(self._on_card_edit)
         card.notebook_requested.connect(self._on_notebook_requested)
+        card.checklist.reveal_input.connect(self._reveal_checklist_input)
         card.checklist.changed.connect(self._on_checklist_changed)
         card.name_edited.connect(self._on_card_name_edited)
         card.set_dark_mode(self._dark_mode)
@@ -1028,12 +1032,15 @@ class MainWindow(QMainWindow):
 
     # Event handlers
 
+    def _start_new_timer(self, task: Task):
+        self.task_manager.start_task(task.id)
+        self._create_timer_card(task)
+        self._move_card_to_front(task.id)
+
     def _on_preset_selected(self, preset: Preset):
         """Handle preset selection."""
         task = self.task_manager.create_from_preset(preset)
-        self._create_timer_card(task)
-        self.task_manager.start_task(task.id)
-        self._move_card_to_front(task.id)
+        self._start_new_timer(task)
         # Refresh presets so ordering reflects updated use_count
         self._refresh_presets_filtered()
 
@@ -1050,9 +1057,7 @@ class MainWindow(QMainWindow):
                     duration_seconds=result['duration_seconds'],
                     category_id=result['category_id'],
                 )
-                self._create_timer_card(task)
-                self.task_manager.start_task(task.id)
-                self._move_card_to_front(task.id)
+                self._start_new_timer(task)
 
                 # Auto-save as preset for future reuse (dedup by name+duration)
                 existing = self.preset_repo.find_by_name_and_duration(
@@ -1369,6 +1374,12 @@ class MainWindow(QMainWindow):
 
         self._apply_task_filters()
 
+    def _reveal_checklist_input(self, editor):
+        if editor.isVisible():
+            if self._view_mode == "card":
+                self.cards_scroll.ensureWidgetVisible(editor, 12, 0)
+            self._main_scroll.ensureWidgetVisible(editor, 0, 16)
+
     def _on_checklist_changed(self, task_id: int):
         task = self.timer_engine.get_task(task_id)
         if task:
@@ -1476,9 +1487,7 @@ class MainWindow(QMainWindow):
         preset = self.preset_repo.find_by_name(task_name)
         if preset:
             task = self.task_manager.create_from_preset(preset)
-            self._create_timer_card(task)
-            self.task_manager.start_task(task.id)
-            self._move_card_to_front(task.id)
+            self._start_new_timer(task)
             self._refresh_presets_filtered()
 
     # --- Scheduled reminders ---
@@ -1582,9 +1591,7 @@ class MainWindow(QMainWindow):
             duration_seconds=reminder.auto_start_minutes * 60,
             category_id=category_id,
         )
-        self._create_timer_card(task)
-        self.task_manager.start_task(task.id)
-        self._move_card_to_front(task.id)
+        self._start_new_timer(task)
 
     def _queue_reminder_popup(self, reminder: Reminder):
         """Show the alarm popup, one at a time."""
@@ -1630,10 +1637,10 @@ class MainWindow(QMainWindow):
                 duration_seconds=task.duration_seconds,
                 category_id=task.category_id,
             )
+            # Carry progress into the next interval without changing history.
+            new_task.subtasks = deepcopy(task.subtasks)
             self._remove_timer_card(task.id)
-            self._create_timer_card(new_task)
-            self.task_manager.start_task(new_task.id)
-            self._move_card_to_front(new_task.id)
+            self._start_new_timer(new_task)
         else:
             # Remove completed card
             self._remove_timer_card(task.id)

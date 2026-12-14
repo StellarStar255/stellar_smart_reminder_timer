@@ -1,6 +1,6 @@
 """One level of checklist items owned by a timer."""
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 )
@@ -10,6 +10,7 @@ from src.models.task import Subtask, Task
 
 class SubtaskList(QWidget):
     changed = pyqtSignal(int)
+    reveal_input = pyqtSignal(QWidget)
 
     def __init__(self, task: Task, compact: bool):
         super().__init__()
@@ -28,6 +29,10 @@ class SubtaskList(QWidget):
         layout.addLayout(self.rows)
         entry = QHBoxLayout()
         self.input = QLineEdit()
+        # Wait for both nested scroll areas to resize after inserting a row.
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_input)
         self.input.setPlaceholderText("输入子任务")
         self.input.setToolTip("按回车连续添加子任务")
         self.input.returnPressed.connect(self._add)
@@ -79,11 +84,18 @@ class SubtaskList(QWidget):
         self.setVisible(expanded)
         self._summary()
         if expanded and not self.task.subtasks:
-            self.input.setFocus()
+            self._focus_input()
+
+    def _reveal_input(self):
+        self.reveal_input.emit(self.input)
+
+    def _focus_input(self):
+        self.input.setFocus()
+        self._reveal_timer.start(15)
 
     def start_adding(self):
         self.toggle.setChecked(True)
-        self.input.setFocus()
+        self._focus_input()
 
     def _save(self):
         self._summary()
@@ -97,7 +109,7 @@ class SubtaskList(QWidget):
             self._append_row(item)
             self.input.clear()
             self._save()
-        self.input.setFocus()
+        self._focus_input()
 
     def _append_row(self, item):
         row = QHBoxLayout()
