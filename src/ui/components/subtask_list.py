@@ -1,6 +1,6 @@
 """One level of checklist items owned by a timer."""
 
-from PyQt6.QtCore import QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 )
@@ -33,20 +33,26 @@ class SubtaskList(QWidget):
         self.rows.setSpacing(2)
         layout.addLayout(self.rows)
         entry = QHBoxLayout()
+        entry.setSpacing(4)
         self.input = QLineEdit()
         # Wait for both nested scroll areas to resize after inserting a row.
         self._reveal_timer = QTimer(self)
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._reveal_input)
         self.input.setPlaceholderText("输入子任务")
-        self.input.setToolTip("按回车连续添加子任务")
-        self.input.returnPressed.connect(self._add)
+        self.input.setToolTip("回车添加，空白回车或 Esc 收起清单")
+        self.input.returnPressed.connect(self._submit)
         entry.addWidget(self.input, 1)
         add = QPushButton("＋")
         add.setFixedSize(24, 26)
         add.setToolTip("添加子任务")
         add.clicked.connect(self._add)
         entry.addWidget(add)
+        self.collapse_btn = QPushButton("收起")
+        self.collapse_btn.setToolTip("收起子任务清单（Esc），保留未提交的输入")
+        self.collapse_btn.setFixedSize(36, 26)
+        self.collapse_btn.clicked.connect(self._collapse)
+        entry.addWidget(self.collapse_btn)
         layout.addLayout(entry)
         for item in task.subtasks:
             self._append_row(item)
@@ -96,7 +102,19 @@ class SubtaskList(QWidget):
 
         self._sync_toggle_visibility()
 
+    def _collapse(self):
+        self.toggle.setChecked(False)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._collapse()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _expand(self, expanded):
+        if not expanded:
+            self._reveal_timer.stop()
         self.setVisible(expanded)
         self._summary()
         if expanded and not self.task.subtasks:
@@ -117,14 +135,22 @@ class SubtaskList(QWidget):
         self._summary()
         self.changed.emit(self.task.id)
 
+    def _submit(self):
+        if self.input.text():
+            self._add()
+        else:
+            self._collapse()
+
     def _add(self):
         name = self.input.text().strip()
-        if name:
-            item = Subtask(name)
-            self.task.subtasks.append(item)
-            self._append_row(item)
-            self.input.clear()
-            self._save()
+        if not name:
+            self._focus_input()
+            return
+        item = Subtask(name)
+        self.task.subtasks.append(item)
+        self._append_row(item)
+        self.input.clear()
+        self._save()
         self._focus_input()
 
     def _append_row(self, item):

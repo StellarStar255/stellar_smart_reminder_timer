@@ -216,3 +216,36 @@ class TestSubtasks(unittest.TestCase):
             panel.toggle.click()
             hover(outside)
             self.assertFalse(panel.toggle.isVisible())
+
+    def test_exit_subtask_entry(self):
+        window = self.window()
+        for mode in ("card", "list"):
+            if window._view_mode != mode:
+                window._toggle_view_mode()
+            card = window._timer_cards[1 if mode == "card" else 2]
+            panel = card.checklist
+            panel.start_adding()
+            QTest.qWait(30)
+            QTest.keyClick(panel.input, Qt.Key.Key_Escape)
+            self.assertFalse(panel.isVisible())
+            self.assertFalse(panel.toggle.isChecked())
+            panel.start_adding()
+            panel.input.setText("选花盆")
+            QTest.keyClick(panel.input, Qt.Key.Key_Return)
+            self.assertTrue(panel.input.isVisible())
+            panel.input.setText("准备土壤")
+            QTest.keyClick(panel.input, Qt.Key.Key_Escape)
+            self.assertFalse(panel.isVisible())
+            panel.toggle.click()
+            self.assertEqual(panel.input.text(), "准备土壤")
+            QTest.qWait(30)
+            self.assertTrue(panel.collapse_btn.isVisible())
+            self.assertGreaterEqual(panel.input.width(), 60)
+            QTest.mouseClick(panel.collapse_btn, Qt.MouseButton.LeftButton)
+            self.assertFalse(panel.isVisible())
+            panel.start_adding()
+            panel.input.clear()
+            QTest.keyClick(panel.input, Qt.Key.Key_Return)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual([i.name for i in self.repo.get_by_id(card.task.id).subtasks], ["选花盆"])
+            self.assertEqual(card.task.status, TaskStatus.PAUSED)
