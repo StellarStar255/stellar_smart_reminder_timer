@@ -1,0 +1,166 @@
+"""One level of checklist items owned by a timer."""
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
+)
+
+from src.models.task import Subtask, Task
+
+
+class SubtaskList(QWidget):
+    changed = pyqtSignal(int)
+
+    def __init__(self, task: Task, compact: bool):
+        super().__init__()
+        self.task = task
+        self.setObjectName("subtasks")
+        self.toggle = QPushButton()
+        self.toggle.setCheckable(True)
+        self.toggle.setToolTip("展开或收起子任务，共用主任务倒计时")
+        self.toggle.toggled.connect(self._expand)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(52 if compact else 0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(2)
+        layout.addLayout(self.rows)
+        entry = QHBoxLayout()
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("输入子任务")
+        self.input.setToolTip("按回车连续添加子任务")
+        self.input.returnPressed.connect(self._add)
+        entry.addWidget(self.input, 1)
+        add = QPushButton("＋")
+        add.setFixedSize(24, 26)
+        add.setToolTip("添加子任务")
+        add.clicked.connect(self._add)
+        entry.addWidget(add)
+        layout.addLayout(entry)
+        for item in task.subtasks:
+            self._append_row(item)
+        self.hide()
+        self._summary()
+
+    def set_dark_mode(self, dark: bool):
+        accent = "#64b5ff" if dark else "#0062c8"
+        muted = "#aaaab0" if dark else "#68686e"
+        button = f"""
+            QPushButton {{ color: {accent}; background: transparent;
+                padding: 2px; font-size: 12px; border: none; }}
+            QPushButton:hover {{ background: rgba(64, 145, 255, 0.14); }}
+        """
+        self.toggle.setStyleSheet(button)
+        self.setStyleSheet(button + f"""
+            QWidget#subtasks {{ background: transparent; }}
+            QPushButton#check {{ padding: 0; border-radius: 4px;
+                border: 1px solid {muted}; }}
+            QPushButton#check:checked {{ color: white; background: #007aff; border-color: #007aff; }}
+            QLineEdit {{ padding: 3px; min-height: 18px; font-size: 13px; }}
+            QLineEdit[item="true"]:!focus {{
+                background: transparent; border: 1px solid transparent;
+            }}
+            QLineEdit[item="true"]:hover {{ border: 1px solid {muted}; }}
+            QLineEdit[done="true"]:!focus {{ color: {muted}; }}
+            QPushButton#remove {{ color: {muted}; }}
+            QPushButton#remove:hover {{ color: #ff453a; }}
+        """)
+
+    def _summary(self):
+        items = self.task.subtasks
+        arrow = "▾" if self.toggle.isChecked() else "▸"
+        if items:
+            self.toggle.setText(f"{arrow} 子任务 {sum(i.done for i in items)}/{len(items)}")
+        else:
+            self.toggle.setText("▾ 子任务" if self.toggle.isChecked() else "＋ 子任务")
+
+    def _expand(self, expanded):
+        self.setVisible(expanded)
+        self._summary()
+        if expanded and not self.task.subtasks:
+            self.input.setFocus()
+
+    def start_adding(self):
+        self.toggle.setChecked(True)
+        self.input.setFocus()
+
+    def _save(self):
+        self._summary()
+        self.changed.emit(self.task.id)
+
+    def _add(self):
+        name = self.input.text().strip()
+        if name:
+            item = Subtask(name)
+            self.task.subtasks.append(item)
+            self._append_row(item)
+            self.input.clear()
+            self._save()
+        self.input.setFocus()
+
+    def _append_row(self, item):
+        row = QHBoxLayout()
+        check = QPushButton()
+        check.setObjectName("check")
+        check.setCheckable(True)
+        check.setFixedSize(16, 16)
+        check.setChecked(item.done)
+        check.setToolTip("标记完成或撤销完成")
+        row.addWidget(check)
+        edit = QLineEdit(item.name)
+        edit.setProperty("item", True)
+        edit.setToolTip(item.name)
+        edit.setCursorPosition(0)
+        row.addWidget(edit, 1)
+        remove = QPushButton("×")
+        remove.setObjectName("remove")
+        remove.setFixedSize(24, 24)
+        remove.setToolTip("删除子任务")
+        row.addWidget(remove)
+        self.rows.addLayout(row)
+
+        def style_name():
+            check.setText("✓" if item.done else "")
+            check.setAccessibleName(item.name)
+            font = edit.font()
+            font.setStrikeOut(item.done)
+            edit.setFont(font)
+            edit.setProperty("done", item.done)
+            edit.style().unpolish(edit)
+            edit.style().polish(edit)
+
+        def toggle(checked):
+            item.done = checked
+            style_name()
+            self._save()
+
+        def rename():
+            name = edit.text().strip() or item.name
+            edit.setText(name)
+            edit.setCursorPosition(0)
+            edit.setToolTip(name)
+            if name != item.name:
+                item.name = name
+                check.setAccessibleName(name)
+                self._save()
+
+        def delete():
+            if QMessageBox.question(self, "删除子任务", f"删除「{item.name}」？",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            # Identical names and completion states are allowed.
+            index = self.rows.indexOf(row)
+            self.task.subtasks.pop(index)
+            self.rows.removeItem(row)
+            for widget in (check, edit, remove):
+                widget.hide()
+                widget.deleteLater()
+            row.deleteLater()
+            self._save()
+
+        style_name()
+        check.toggled.connect(toggle)
+        edit.editingFinished.connect(rename)
+        remove.clicked.connect(delete)

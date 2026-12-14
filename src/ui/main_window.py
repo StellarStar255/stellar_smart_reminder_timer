@@ -478,8 +478,8 @@ class MainWindow(QMainWindow):
         task_search_row.setSpacing(10)
 
         self.task_search_input = QLineEdit()
-        self.task_search_input.setPlaceholderText("🔍 搜索任务，空格分隔多个关键词…")
-        self.task_search_input.setToolTip("空格分隔多个关键词，任务名需同时包含所有关键词")
+        self.task_search_input.setPlaceholderText("🔍 搜索任务或子任务…")
+        self.task_search_input.setToolTip("用空格分隔关键词，可同时搜索主任务和子任务")
         self.task_search_input.setClearButtonEnabled(True)
         self.task_search_input.setFixedHeight(34)
         self.task_search_input.setFixedWidth(300)
@@ -913,6 +913,7 @@ class MainWindow(QMainWindow):
                 if isinstance(w, TimerCard):
                     old_cards.append(w)
 
+        expanded = {card.task.id for card in old_cards if card.checklist.toggle.isChecked()}
         tasks = [card.task for card in old_cards]
         self._timer_cards.clear()
         for card in old_cards:
@@ -921,6 +922,8 @@ class MainWindow(QMainWindow):
 
         for task in tasks:
             self._create_timer_card(task)
+            if task.id in expanded:
+                self._timer_cards[task.id].checklist.toggle.setChecked(True)
 
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
@@ -929,7 +932,7 @@ class MainWindow(QMainWindow):
         """Show/hide timer cards by the category filter and search query.
 
         The query is split on whitespace into keywords combined with AND:
-        a card matches only if its name contains every keyword.
+        keywords may appear in the timer name or its checklist.
         """
         keywords = self.task_search_input.text().lower().split()
         visible = 0
@@ -942,8 +945,12 @@ class MainWindow(QMainWindow):
                     and task.category_id == self._selected_category_id
                 )
             if matches and keywords:
-                name = ((task.name if task else card.task.name) or "").lower()
-                matches = all(kw in name for kw in keywords)
+                task = task or card.task
+                name = task.name.lower()
+                text = " ".join([name, *(item.name.lower() for item in task.subtasks)])
+                matches = all(kw in text for kw in keywords)
+                if matches and any(kw not in name for kw in keywords):
+                    card.checklist.toggle.setChecked(True)
             card.setVisible(matches)
             if matches:
                 visible += 1
@@ -968,6 +975,7 @@ class MainWindow(QMainWindow):
         card.stop_clicked.connect(self._on_card_stop)
         card.edit_requested.connect(self._on_card_edit)
         card.notebook_requested.connect(self._on_notebook_requested)
+        card.checklist.changed.connect(self._on_checklist_changed)
         card.name_edited.connect(self._on_card_name_edited)
         card.set_dark_mode(self._dark_mode)
 
@@ -975,7 +983,7 @@ class MainWindow(QMainWindow):
             self.list_layout.addWidget(card)
         else:
             # Add to layout before stretch
-            self.timer_layout.insertWidget(self.timer_layout.count() - 1, card)
+            self.timer_layout.insertWidget(self.timer_layout.count() - 1, card, 0, Qt.AlignmentFlag.AlignTop)
         self._timer_cards[task.id] = card
 
         # Sync visibility (empty label, active search/category filters)
@@ -1358,6 +1366,15 @@ class MainWindow(QMainWindow):
                     category = self._categories.get(task.category_id)
                     self._timer_cards[task_id].set_category(category)
                     self._timer_cards[task_id].update_task(task)
+
+        self._apply_task_filters()
+
+    def _on_checklist_changed(self, task_id: int):
+        task = self.timer_engine.get_task(task_id)
+        if task:
+            self.task_repo.update(task)
+            if self.task_search_input.text().strip():
+                self._apply_task_filters()
 
     def _on_card_name_edited(self, task_id: int, new_name: str):
         """Persist an inline rename from a timer card."""
@@ -2104,13 +2121,12 @@ class MainWindow(QMainWindow):
 
         # Remove from layout and re-insert
         item = layout.takeAt(src_idx)
-        widget = item.widget()
 
         # Adjust index after removal
         if src_idx < drop_idx:
             drop_idx -= 1
 
-        layout.insertWidget(drop_idx, widget)
+        layout.insertItem(drop_idx, item)
 
         # Persist new order to database
         order_mapping = []
@@ -2118,6 +2134,7 @@ class MainWindow(QMainWindow):
             item = layout.itemAt(i)
             w = item.widget()
             if isinstance(w, TimerCard):
+                w.task.display_order = i
                 order_mapping.append((i, w.task.id))
         self.task_repo.update_display_orders(order_mapping)
 
@@ -2147,13 +2164,14 @@ class MainWindow(QMainWindow):
         # src_idx > first_card_idx here, so removing it doesn't shift the
         # front position; re-insert the card at the front.
         item = layout.takeAt(src_idx)
-        layout.insertWidget(first_card_idx, item.widget())
+        layout.insertItem(first_card_idx, item)
 
         order_mapping = []
         for i in range(layout.count()):
             w = layout.itemAt(i).widget()
             if isinstance(w, TimerCard):
-                order_mapping.append((len(order_mapping), w.task.id))
+                w.task.display_order = len(order_mapping)
+                order_mapping.append((w.task.display_order, w.task.id))
         self.task_repo.update_display_orders(order_mapping)
 
         # Scroll back to the start so the just-activated card is visible.

@@ -1,6 +1,6 @@
 """Task data model."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Optional
@@ -13,6 +13,12 @@ class TaskStatus(Enum):
     PAUSED = "paused"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+
+
+@dataclass
+class Subtask:
+    name: str
+    done: bool = False
 
 
 @dataclass
@@ -31,6 +37,7 @@ class Task:
     completed_at: Optional[datetime] = None
     notes: str = ""
     display_order: int = 0
+    subtasks: list[Subtask] = field(default_factory=list)
 
     @property
     def remaining_seconds(self) -> int:
@@ -101,6 +108,7 @@ class Task:
             'completed_at': self.completed_at.isoformat() if self.completed_at else None,
             'notes': self.notes,
             'display_order': self.display_order,
+            'subtasks': [asdict(item) for item in self.subtasks],
         }
 
     @classmethod
@@ -118,4 +126,5 @@ class Task:
             completed_at=datetime.fromisoformat(data['completed_at']) if data.get('completed_at') else None,
             notes=data.get('notes', ''),
             display_order=data.get('display_order', 0),
+            subtasks=[Subtask(**item) for item in data.get('subtasks', [])],
         )

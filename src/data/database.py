@@ -167,6 +167,11 @@ class Database:
         except Exception:
             pass  # Column already exists
 
+        columns = self.connection.execute("PRAGMA table_info(tasks)")
+        if "subtasks" not in {row["name"] for row in columns}:
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN subtasks TEXT NOT NULL DEFAULT '[]'")
+            self.connection.commit()
+
         self._backfill_stopped_task_history()
 
     def _backfill_stopped_task_history(self):

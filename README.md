@@ -5,6 +5,7 @@ A smart task timer and reminder app for macOS.
 ## Features
 
 - **Preset Timers** - Quick-start with preset time cards, or create custom timers
+- **Subtasks** - Expand a timer’s checklist, press Enter to add each step, and check off items without changing the countdown. Search matches both timers and their steps.
 - **Scheduled Reminders** - Fire at a specific date and time, with daily / weekday / weekly / monthly repeats
 - **Category Management** - Organize tasks by categories (study, work, exercise, etc.)
 - **Statistics Dashboard** - View time distribution charts and task analytics

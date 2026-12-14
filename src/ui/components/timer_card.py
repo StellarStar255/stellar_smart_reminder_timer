@@ -9,6 +9,7 @@ from PyQt6.QtGui import QDrag, QFont, QPainter, QColor
 from typing import List
 
 from src.models import Task, TaskStatus, Category
+from src.ui.components.subtask_list import SubtaskList
 from src.ui.components.circular_progress import CircularProgress
 
 
@@ -109,7 +110,9 @@ class TimerCard(QFrame):
         self.time_label = None
         self.status_label = None
 
+        self.checklist = SubtaskList(task, view_mode == "list")
         self._setup_ui()
+        self.layout().addWidget(self.checklist)
         self._update_display()
 
         # Enable right-click context menu
@@ -130,7 +133,7 @@ class TimerCard(QFrame):
     def _apply_frame_style(self):
         """Apply the outer frame style for the current theme and view mode.
 
-        List rows have a fixed 64px height, so the frame must not add QSS
+        Compact rows use layout margins, so the frame must not add QSS
         padding on top of the layout margins or the content gets squeezed.
         """
         if self._dark_mode:
@@ -188,9 +191,12 @@ class TimerCard(QFrame):
 
     def _setup_list_ui(self):
         """Compact one-row layout for the list view."""
-        layout = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 8, 14, 8)
+        outer.setSpacing(6)
+        layout = QHBoxLayout()
+        outer.addLayout(layout)
         layout.setSpacing(12)
-        layout.setContentsMargins(14, 8, 14, 8)
 
         # Small progress ring (clickable, no inner text)
         self.progress = CircularProgress()
@@ -230,7 +236,12 @@ class TimerCard(QFrame):
                 background: transparent;
             }
         """)
-        text_col.addWidget(self.category_label)
+        meta = QHBoxLayout()
+        meta.setSpacing(10)
+        meta.addWidget(self.category_label)
+        meta.addWidget(self.checklist.toggle)
+        meta.addStretch()
+        text_col.addLayout(meta)
         layout.addLayout(text_col, 1)
 
         # Remaining time + status
@@ -258,9 +269,8 @@ class TimerCard(QFrame):
         layout.addWidget(self.toggle_btn)
         layout.addWidget(self.stop_btn)
 
-        # Full-width row with a fixed height
+        # Let the row grow when the checklist opens.
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(64)
 
     def _setup_card_ui(self):
         """Vertical card layout for the grid view."""
@@ -323,6 +333,7 @@ class TimerCard(QFrame):
         btn_layout.addWidget(self.stop_btn, 1)
 
         layout.addLayout(btn_layout)
+        layout.addWidget(self.checklist.toggle)
 
         # Set size policy
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -428,7 +439,8 @@ class TimerCard(QFrame):
         if child is self.name_label or self._is_in_name_area(event.pos()):
             self._start_name_edit()
             return
-        if child in (self.toggle_btn, self.stop_btn, self.progress):
+        if child in (self.toggle_btn, self.stop_btn, self.progress, self.checklist.toggle) or (
+                child and self.checklist.isAncestorOf(child)):
             super().mouseDoubleClickEvent(event)
             return
         self.notebook_requested.emit(self.task.name)
@@ -482,6 +494,7 @@ class TimerCard(QFrame):
     def _show_context_menu(self, pos):
         """Show right-click context menu for the timer card."""
         menu = QMenu(self)
+        add_action = menu.addAction("添加子任务")
         edit_action = menu.addAction("编辑此计时器")
         copy_name_action = menu.addAction("复制当前名称")
         menu.addSeparator()
@@ -493,7 +506,9 @@ class TimerCard(QFrame):
         stop_action = menu.addAction("停止")
 
         action = menu.exec(self.mapToGlobal(pos))
-        if action == edit_action:
+        if action == add_action:
+            self.checklist.start_adding()
+        elif action == edit_action:
             self.edit_requested.emit(self.task.id)
         elif action == copy_name_action:
             QApplication.clipboard().setText(self.task.name)
@@ -523,6 +538,7 @@ class TimerCard(QFrame):
     def set_dark_mode(self, enabled: bool):
         """Toggle dark mode styling."""
         self._dark_mode = enabled
+        self.checklist.set_dark_mode(enabled)
         self._apply_frame_style()
         if enabled:
             self.name_label.setTextColor("#ffffff")

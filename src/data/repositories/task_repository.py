@@ -1,5 +1,6 @@
 """Task data repository."""
 
+import json
 from typing import List, Optional
 from datetime import datetime, date
 
@@ -24,13 +25,13 @@ class TaskRepository:
 
         cursor = self.db.execute(
             """INSERT INTO tasks (name, duration_seconds, category_id, status,
-               elapsed_seconds, created_at, started_at, completed_at, notes, display_order)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               elapsed_seconds, created_at, started_at, completed_at, notes, display_order, subtasks)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (task.name, task.duration_seconds, task.category_id, task.status.value,
              task.elapsed_seconds, task.created_at.isoformat(),
              task.started_at.isoformat() if task.started_at else None,
              task.completed_at.isoformat() if task.completed_at else None,
-             task.notes, task.display_order)
+             task.notes, task.display_order, json.dumps(task.to_dict()["subtasks"]))
         )
         self.db.commit()
         task.id = cursor.lastrowid
@@ -40,13 +41,13 @@ class TaskRepository:
         """Update an existing task."""
         self.db.execute(
             """UPDATE tasks SET name=?, duration_seconds=?, category_id=?, status=?,
-               elapsed_seconds=?, started_at=?, completed_at=?, notes=?, display_order=?
+               elapsed_seconds=?, started_at=?, completed_at=?, notes=?, display_order=?, subtasks=?
                WHERE id=?""",
             (task.name, task.duration_seconds, task.category_id, task.status.value,
              task.elapsed_seconds,
              task.started_at.isoformat() if task.started_at else None,
              task.completed_at.isoformat() if task.completed_at else None,
-             task.notes, task.display_order, task.id)
+             task.notes, task.display_order, json.dumps(task.to_dict()["subtasks"]), task.id)
         )
         self.db.commit()
         return task
@@ -178,16 +179,7 @@ class TaskRepository:
 
     def _row_to_task(self, row) -> Task:
         """Convert database row to Task object."""
-        return Task(
-            id=row['id'],
-            name=row['name'],
-            duration_seconds=row['duration_seconds'],
-            category_id=row['category_id'],
-            status=TaskStatus(row['status']),
-            elapsed_seconds=row['elapsed_seconds'],
-            created_at=datetime.fromisoformat(row['created_at']),
-            started_at=datetime.fromisoformat(row['started_at']) if row['started_at'] else None,
-            completed_at=datetime.fromisoformat(row['completed_at']) if row['completed_at'] else None,
-            notes=row['notes'] or '',
-            display_order=row['display_order'] if 'display_order' in row.keys() else 0,
-        )
+        data = dict(row)
+        data["notes"] = data["notes"] or ""
+        data["subtasks"] = json.loads(data["subtasks"])
+        return Task.from_dict(data)
