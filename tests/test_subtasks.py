@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton
 
 from src.data.database import Database
 from src.data.repositories import TaskRepository
@@ -52,8 +52,15 @@ class TestSubtasks(unittest.TestCase):
         window = self.window()
         card = window._timer_cards[2]
 
+        # Cocoa can deliver timer events before the popup becomes active.
+        poll = QTimer(card)
+        poll.setInterval(15)
+
         def choose_add():
-            menu = self.app.activePopupWidget()
+            menu = next((m for m in card.findChildren(QMenu) if m.isVisible()), None)
+            if menu is None:
+                return
+            poll.stop()
             action = next((a for a in menu.actions() if a.text() == "添加子任务"), None)
             if not action:
                 menu.close()
@@ -61,8 +68,10 @@ class TestSubtasks(unittest.TestCase):
             menu.setActiveAction(action)
             QTest.keyClick(menu, Qt.Key.Key_Return)
 
-        QTimer.singleShot(50, choose_add)
+        poll.timeout.connect(choose_add)
+        poll.start()
         card._show_context_menu(card.rect().center())
+        poll.stop()
         QTest.qWait(40)
         self.assertTrue(card.checklist.isVisible())
         window._on_card_toggle(2)
@@ -181,6 +190,9 @@ class TestSubtasks(unittest.TestCase):
     def test_hover_add_only_for_empty_collapsed_checklist(self):
         window = self.window()
         window.resize(1100, 960)
+        window.raise_()
+        window.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(window, 2000))
         for mode in ("card", "list"):
             if window._view_mode != mode:
                 window._toggle_view_mode()
@@ -190,8 +202,11 @@ class TestSubtasks(unittest.TestCase):
             outside = window.task_search_input
 
             def hover(widget):
-                QTest.mouseMove(widget, widget.rect().center())
-                QTest.qWait(40)
+                for _ in range(10):
+                    QTest.mouseMove(widget, widget.rect().center())
+                    QTest.qWait(30)
+                    if card.underMouse() == (widget is not outside):
+                        break
 
             hover(outside)
             self.assertFalse(panel.toggle.isVisible())

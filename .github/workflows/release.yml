@@ -28,6 +28,10 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt pyinstaller
+      - name: Test task tree, timers and database upgrades
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
       - name: Import signing certificate
         if: env.MACOS_CERT_P12 != ''
         run: |
@@ -74,6 +78,10 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt pyinstaller
+      - name: Test task tree, timers and database upgrades
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
       - name: Build app
         run: pyinstaller --noconfirm packaging/stellarpulse.spec
       - name: Read version
@@ -105,6 +113,10 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt pyinstaller
+      - name: Test task tree, timers and database upgrades
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
       - name: Build deb
         run: bash packaging/build_deb.sh
       - uses: actions/upload-artifact@v4
