@@ -1,14 +1,17 @@
 """Task board drag targeting, feedback and undo for both timer views."""
 
+import json
+from dataclasses import replace
 import sqlite3
 import sys
 from time import monotonic
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QCursor, QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget, QMessageBox
 
-from src.core.task_moves import Move, TaskMoves
+from src.core.task_moves import Move, TaskMoves, PROMOTED_SECONDS
+from src.models import TaskStatus
 from src.ui.components.task_drag import TASK_MIME
 
 
@@ -17,11 +20,16 @@ class TaskBoard(QObject):
         super().__init__(window)
         self.window = window
         self.moves = TaskMoves(window.task_repo, window.timer_engine)
-        self.drafts = {}
-        self.expansion = set()
+        state = json.loads(window.db.get_setting("task_tree_view", "{}"))
+        self.drafts = {int(k): v for k, v in state.get("drafts", {}).items()}
+        self.expansion = set(state.get("expanded", []))
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.timeout.connect(self.save_state)
         self.container = None
         self.target = self.hover = None
         self.expanded = set()
+        self.auto_branches = set()
         self.deadline = None
         self.native_scroll = None
         self.scroll = QTimer(self)
@@ -44,6 +52,143 @@ class TaskBoard(QObject):
         for container in (window.timer_container, window.list_container):
             container.installEventFilter(self)
 
+    def save_later(self):
+        self.save_timer.start(250)
+
+    def save_state(self):
+        self.save_timer.stop()
+        try:
+            temporary = {key for _, key in self.auto_branches}
+            value = json.dumps({"drafts": self.drafts, "expanded": sorted(self.expansion - temporary)})
+            with self.window.db.connection:
+                self.window.db.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+                                       ("task_tree_view", value))
+        except sqlite3.Error:
+            self.message("无法保存展开状态和草稿")
+
+    def panel_for(self, key):
+        for card in self.window._timer_cards.values():
+            if any(node.id == key for node in card.task.walk()):
+                return card.checklist
+        return None
+
+    def insert(self, item):
+        try:
+            with self.window.db.connection:
+                self.moves.repo.write(item)
+            return True
+        except sqlite3.Error:
+            self.message("添加失败，输入已保留")
+            return False
+
+    def rename(self, item, name):
+        try:
+            self.moves.repo.update(replace(item, name=name))
+        except (sqlite3.Error, ValueError):
+            self.message("重命名失败，已保留原名")
+            return False
+        item.name = name
+        self.window._apply_task_filters()
+        return True
+
+    def edit_timer(self, item):
+        from src.ui.components.timer_card import EditTimerDialog
+        w = self.window
+        draft = replace(item, duration_seconds=item.duration_seconds or PROMOTED_SECONDS)
+        dialog = EditTimerDialog(draft, list(w._categories.values()), w, dark_mode=w._dark_mode)
+        if dialog.exec() and self.panel_for(item.id) and not item.done:
+            edited = replace(item, **dialog.get_result(), checklist_only=False,
+                             status=TaskStatus.PAUSED if item.checklist_only else item.status)
+            try:
+                self.moves.repo.update(edited)
+            except sqlite3.Error:
+                self.message("计时设置保存失败")
+                return
+            vars(item).update(vars(edited))
+            w.timer_engine.add_task(item)
+            self.panel_for(item.id).render()
+            w._apply_task_filters()
+
+    def choose(self, title, prompt, first, second):
+        box = QMessageBox(self.window)
+        box.setWindowTitle(title)
+        box.setText(prompt)
+        one = box.addButton(first, QMessageBox.ButtonRole.AcceptRole)
+        two = box.addButton(second, QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(one)
+        box.exec()
+        return 1 if box.clickedButton() == one else 2 if box.clickedButton() == two else 0
+
+    def delete(self, item):
+        if item.subtasks:
+            choice = self.choose("删除任务", f"如何处理「{item.name}」的子任务？",
+                                 "保留子任务并提升一级", "删除整组")
+            if not choice:
+                return
+        else:
+            if QMessageBox.question(self.window, "删除任务", f"删除「{item.name}」？",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            choice = 2
+        try:
+            roots = self.moves.delete(self.roots(), item, choice == 1)
+        except (ValueError, sqlite3.Error):
+            self.message("删除失败，任务已保留")
+            return
+        for node in ([item] if choice == 1 else item.walk()):
+            self.forget(node.id)
+        self.save_later()
+        if item.parent_id is None:
+            self.window._rebuild_timer_cards(roots)
+        else:
+            panel = self.panel_for(item.parent_id)
+            if panel.entry_parent.id not in {node.id for node in panel.task.walk()}:
+                panel._entry(panel.scope)
+            panel.render()
+            self.window._apply_task_filters()
+        self.window._update_stats()
+
+    def complete(self, item, checked):
+        if not checked and item.completed_at is not None:
+            self.window.restart_interval(item)
+            return
+        targets = [item]
+        if checked and any(not node.done for node in item.walk() if node is not item):
+            choice = self.choose("完成任务", f"「{item.name}」还有未完成的子任务。",
+                                 "仅完成当前任务", "一起完成所有子任务")
+            if not choice:
+                return
+            if choice == 2:
+                targets = [node for node in item.walk() if not node.done]
+        panel = self.panel_for(item.id)
+        if not panel:
+            return
+        changes = []
+        for node in targets:
+            status = TaskStatus.COMPLETED if checked else (
+                TaskStatus.PENDING if node.checklist_only else TaskStatus.PAUSED)
+            changes.append((node, replace(node, status=status, pinned=checked and node.parent_id is None)))
+        try:
+            with self.window.db.connection:
+                for _, copy in changes:
+                    self.moves.repo.write(copy)
+        except sqlite3.Error:
+            self.message("保存失败，完成状态未改变")
+            return
+        for node, copy in changes:
+            if checked and node.status == TaskStatus.RUNNING:
+                self.window.timer_engine.pause(node.id)
+            vars(node).update(vars(copy))
+        if item.parent_id is None:
+            self.window._rebuild_timer_cards()
+        elif len(changes) > 1:
+            panel.render()
+        elif not item.checklist_only:
+            panel.refresh_timer(item)
+        self.window._update_stats()
+
     def cards(self):
         layout = self.window._active_cards_layout()
         return [layout.itemAt(i).widget() for i in range(layout.count())
@@ -58,6 +203,7 @@ class TaskBoard(QObject):
         self.moves.history = [move for move in self.moves.history
                               if task_id not in (move.task_id, move.parent_id)]
         self.toast.hide()
+        self.save_later()
 
     def message(self, text, undo=False):
         self.toast.setText(text + ("    撤销" if undo else ""))
@@ -90,15 +236,23 @@ class TaskBoard(QObject):
             return
         if new is None:
             return
+        # Reveal the destination and the moved branch without expanding all leaves.
+        if move.parent_id is not None:
+            source = next(node for root in new for node in root.walk() if node.id == move.task_id)
+            if source.subtasks:
+                self.expansion.add(move.task_id)
+                self.save_later()
         self.window._rebuild_timer_cards(new)
         parent = move.parent_id
-        card = self.window._timer_cards[parent or move.task_id]
+        panel = self.panel_for(move.task_id)
+        card = self.window._timer_cards[panel.task.id]
         if parent:
-            card.checklist.toggle.setChecked(True)
+            panel.reveal([parent])
+            destination = next(t for t in panel.task.walk() if t.id == parent)
         if undo:
             text = "已撤销移动"
         elif parent:
-            text = f"已移至「{card.task.name[:20]}」下"
+            text = f"已移至「{destination.name[:20]}」下"
         elif self.moves.history[-1].parent_id is not None:
             text = f"已将「{card.task.name[:20]}」移为独立任务"
         else:
@@ -161,6 +315,11 @@ class TaskBoard(QObject):
             if card:
                 card.checklist.toggle.setChecked(False)
         self.expanded.clear()
+        for panel, key in self.auto_branches:
+            panel.expanded.discard(key)
+        for panel in {p for p, _ in self.auto_branches}:
+            panel.render()
+        self.auto_branches.clear()
         self.target = self.hover = self.container = None
 
     def activate(self):
@@ -237,40 +396,89 @@ class TaskBoard(QObject):
         self.feedback(rect, "松开调整顺序" if self.source_id in self.window._timer_cards else "松开成为独立任务")
 
     def inside(self, card):
-        task = card.task
         panel = card.checklist
-        rect = card.geometry()
-        source = self.window._timer_cards.get(self.source_id)
-        if task.id == self.source_id or task.done or (source and source.task.subtasks):
-            self.hover = None
-            self.deadline = None
-            reason = ("不能移到自身" if task.id == self.source_id else
-                      "已完成的任务不能接收子任务" if task.done else "请先移出已有子任务")
-            self.feedback(QRect(), "⊘ " + reason)
-            return
+        nodes = {node.id: node for node in card.task.walk()}
+        source = nodes.get(self.source_id)
+        forbidden = {node.id for node in source.walk()} if source else set()
         local = panel.mapFrom(self.container, self.point)
-        if panel.isVisible() and panel.rect().contains(local):
-            self.deadline = None
-            self.hover = task.id
-            index = len(panel.handles)
-            y = panel.input.y()-3
-            for i, handle in enumerate(panel.handles):
-                if local.y() < handle.geometry().center().y():
-                    index, y = i, handle.y()-2
-                    break
-            self.target = Move(self.source_id, task.id, index)
-            left = panel.layout().contentsMargins().left()
-            start = panel.mapTo(self.container, QPoint(left, y))
-            self.feedback(QRect(start.x(), start.y(), panel.width()-left, 3), "松开插入子任务")
+        rect = card.geometry()
+        target = card.task
+        if panel.isVisible() and panel.rect().adjusted(-12, 0, 0, 0).contains(local):
+            target = panel.scope
+            handle = min(panel.handles, key=lambda h: abs(h.geometry().center().y()-local.y()),
+                         default=None)
+            if handle and local.y() < panel.input.y()-3:
+                delta = local.y()-handle.geometry().center().y()
+                item = handle.item
+                if abs(delta) <= 7 and item is not source:
+                    target = item
+                    rect = QRect(panel.mapTo(self.container, QPoint(handle.x(), handle.y())),
+                                 handle.size())
+                    rect.setWidth(panel.width()-handle.x())
+                else:
+                    self.insert_line(panel, nodes, forbidden, handle, local, delta)
+                    return
+            else:
+                self.hover = self.deadline = None
+                if target.id in forbidden:
+                    self.feedback(QRect(), "⊘ 不能移入自身或后代")
+                    return
+                self.target = Move(self.source_id, target.id, len(target.subtasks))
+                start = panel.mapTo(self.container, QPoint(panel.layout().contentsMargins().left(),
+                                                          panel.input.y()-3))
+                self.feedback(QRect(start.x(), start.y(), panel.input.width(), 3), "松开插入子任务")
+                return
+        if target.id in forbidden:
+            self.hover = self.deadline = None
+            self.feedback(QRect(), "⊘ 不能移入自身或后代")
             return
-        if self.hover != task.id:
-            self.hover = task.id
+        if self.hover != target.id:
+            self.hover = target.id
             self.deadline = monotonic() + .35
         if self.deadline and monotonic() < self.deadline:
             self.feedback(rect, "停留以添加子任务", True)
-        else:
-            if self.deadline:
-                self.deadline = None
+            return
+        if self.deadline:
+            self.deadline = None
+            if target is card.task:
                 self.activate()
-            self.target = Move(self.source_id, task.id, len(task.subtasks))
-            self.feedback(rect, "松开添加为子任务", True)
+            elif target.subtasks and target.id not in panel.expanded:
+                self.auto_branches.add((panel, target.id))
+                panel.expanded.add(target.id)
+                panel.render()
+        self.target = Move(self.source_id, target.id, len(target.subtasks))
+        self.feedback(rect, f"松开移入「{target.name[:16]}」", True)
+
+    def insert_line(self, panel, nodes, forbidden, handle, local, delta):
+        self.hover = self.deadline = None
+        item = handle.item
+        parent = nodes[item.parent_id]
+        siblings = parent.subtasks
+        pos = siblings.index(item)
+        after = delta > 0
+        index = pos + int(after)
+        x = handle.x()
+        step = 16 if panel.compact else 12
+        dx = local.x() - handle.geometry().center().x()
+        label = "松开调整顺序"
+        if dx <= -step:
+            index = (self.roots() if parent.parent_id is None else
+                     nodes[parent.parent_id].subtasks).index(parent)+1
+            parent = nodes.get(parent.parent_id)
+            x = max(0, x-step)
+            label = "松开提升一级" if parent else "松开成为独立任务"
+        elif dx >= step and (item.id == self.source_id or local.x() <= handle.x()+step*3):
+            previous = next((t for t in reversed(siblings[:index]) if t.id != self.source_id), None)
+            if previous:
+                parent = previous
+                index = len(parent.subtasks)
+                x += step
+                label = f"松开移入「{parent.name[:16]}」"
+        key = parent.id if parent else None
+        if key in forbidden:
+            self.feedback(QRect(), "⊘ 不能移入自身或后代")
+            return
+        self.target = Move(self.source_id, key, index)
+        y = handle.geometry().bottom()+1 if after else handle.y()-2
+        start = panel.mapTo(self.container, QPoint(x, y))
+        self.feedback(QRect(start.x(), start.y(), panel.width()-x, 3), label)

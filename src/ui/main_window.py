@@ -1,7 +1,6 @@
 """Main application window."""
 
 import sys
-from dataclasses import replace
 from datetime import date, datetime
 from typing import Dict, Optional
 from PyQt6.QtWidgets import (
@@ -808,7 +807,8 @@ class MainWindow(QMainWindow):
 
         # Load active tasks
         for root in self.task_manager.load_active_tasks():
-            self._create_timer_card(root)
+            self._create_timer_card(root, refresh=False)
+        self._apply_task_filters()
 
         # Update stats
         self._update_stats()
@@ -905,11 +905,6 @@ class MainWindow(QMainWindow):
                 if isinstance(w, TimerCard):
                     old_cards.append(w)
 
-        expanded = self.board.expansion
-        expanded.difference_update(card.task.id for card in old_cards)
-        expanded.update(card.task.id for card in old_cards if card.checklist.toggle.isChecked())
-        drafts = self.board.drafts
-        drafts.update({card.task.id: card.checklist.input.text() for card in old_cards})
         if tasks is None:
             tasks = [card.task for card in old_cards]
         self._timer_cards.clear()
@@ -919,14 +914,7 @@ class MainWindow(QMainWindow):
             card.deleteLater()
 
         for task in tasks:
-            self._create_timer_card(task)
-            self._timer_cards[task.id].checklist.input.setText(drafts.get(task.id, ""))
-            if task.id in expanded and not task.done:
-                panel = self._timer_cards[task.id].checklist
-                panel.preview = True
-                panel.toggle.setChecked(True)
-                panel.preview = False
-
+            self._create_timer_card(task, refresh=False)
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
 
@@ -939,24 +927,16 @@ class MainWindow(QMainWindow):
         keywords = self.task_search_input.text().lower().split()
         visible = 0
         for task_id, card in self._timer_cards.items():
-            task = self.timer_engine.get_task(task_id)
-            matches = True
-            if self._selected_category_id is not None:
-                matches = (
-                    task is not None
-                    and (task.category_id == self._selected_category_id or any(
-                        not item.checklist_only and item.category_id == self._selected_category_id
-                        for item in task.subtasks))
-                )
-            if matches and self._selected_category_id is not None and task.category_id != self._selected_category_id:
-                card.checklist.toggle.setChecked(True)
-            if matches and keywords:
-                task = task or card.task
-                name = task.name.lower()
-                text = " ".join([name, *(item.name.lower() for item in task.subtasks)])
-                matches = all(kw in text for kw in keywords)
-                if matches and any(kw not in name for kw in keywords):
-                    card.checklist.toggle.setChecked(True)
+            nodes = list(card.task.walk())
+            cat = self._selected_category_id
+            category_hits = [node for node in nodes if not node.checklist_only and node.category_id == cat]
+            text = " ".join(node.name.lower() for node in nodes)
+            matches = (cat is None or bool(category_hits)) and all(k in text for k in keywords)
+            if matches and (keywords or cat is not None):
+                paths = {node.parent_id for node in nodes[1:] if
+                         (cat is not None and not node.checklist_only and node.category_id == cat)
+                         or any(k in node.name.lower() for k in keywords)}
+                card.checklist.reveal(paths)
             card.setVisible(matches)
             if matches:
                 visible += 1
@@ -973,7 +953,7 @@ class MainWindow(QMainWindow):
         else:
             self.empty_label.hide()
 
-    def _create_timer_card(self, task: Task):
+    def _create_timer_card(self, task: Task, refresh=True):
         """Create a timer card for a task."""
         category = self._categories.get(task.category_id)
         card = TimerCard(task, category, view_mode=self._view_mode)
@@ -981,11 +961,11 @@ class MainWindow(QMainWindow):
         card.stop_clicked.connect(self._on_card_stop)
         card.edit_requested.connect(self._on_card_edit)
         card.notebook_requested.connect(self._on_notebook_requested)
+        card.checklist.bind(self.board)
         card.checklist.reveal_input.connect(self._reveal_checklist_input)
         card.checklist.toggle_timer.connect(self._on_card_toggle)
         card.checklist.promote.connect(lambda key: self.board.apply(
             Move(key, None, self.board.roots().index(task)+1)))
-        card.checklist.changed.connect(self._on_checklist_changed)
         card.name_edited.connect(self._on_card_name_edited)
         card.set_dark_mode(self._dark_mode)
 
@@ -996,8 +976,9 @@ class MainWindow(QMainWindow):
             self.timer_layout.insertWidget(self.timer_layout.count() - 1, card, 0, Qt.AlignmentFlag.AlignTop)
         self._timer_cards[task.id] = card
 
-        # Sync visibility (empty label, active search/category filters)
-        self._apply_task_filters()
+        # Sync visibility once after a batch rebuild.
+        if refresh:
+            self._apply_task_filters()
         self.cards_scroll.updateGeometry()
 
     def _remove_timer_card(self, task_id: int):
@@ -1092,7 +1073,7 @@ class MainWindow(QMainWindow):
             StatsDashboard.CHART_MODE_KEY, self.stats_dashboard._chart_mode
         )
 
-        cursor = self.db.execute("SELECT key, value FROM app_settings")
+        cursor = self.db.execute("SELECT key, value FROM app_settings WHERE key != 'task_tree_view'")
         settings = {row['key']: row['value'] for row in cursor.fetchall()}
 
         cursor = self.db.execute(
@@ -1274,6 +1255,8 @@ class MainWindow(QMainWindow):
         # Overwrite settings and re-apply them to the UI
         settings = data.get('settings', {})
         for key, value in settings.items():
+            if key == "task_tree_view":
+                continue
             self.db.set_setting(str(key), str(value))
         self._apply_imported_settings(settings)
 
@@ -1387,13 +1370,6 @@ class MainWindow(QMainWindow):
                 self.cards_scroll.ensureWidgetVisible(editor, 12, 0)
             self._main_scroll.ensureWidgetVisible(editor, 0, 16)
 
-    def _on_checklist_changed(self, task_id: int):
-        task = self.timer_engine.get_task(task_id)
-        if task:
-            self.task_repo.save_items(task)
-            if self.task_search_input.text().strip():
-                self._apply_task_filters()
-
     def _on_card_name_edited(self, task_id: int, new_name: str):
         """Persist an inline rename from a timer card."""
         task = self.timer_engine.get_task(task_id)
@@ -1443,16 +1419,16 @@ class MainWindow(QMainWindow):
     def _on_task_completed(self, task: Task):
         """Handle task completion."""
         self.board.reset()
-        if task.parent_id is None:
-            self._release_children(task)
         self.notification_service.notify_task_completed(task, self)
         self._update_stats()
 
     def _on_timer_tick(self, task_id: int):
         """Handle timer tick."""
         task = self.timer_engine.get_task(task_id)
-        if task and task.parent_id in self._timer_cards:
-            self._timer_cards[task.parent_id].checklist.refresh_timer(task)
+        if task and task.parent_id is not None:
+            panel = self.board.panel_for(task_id)
+            if panel:
+                panel.refresh_timer(task)
         elif task and task_id in self._timer_cards:
             self._timer_cards[task_id].update_task(task)
 
@@ -1658,37 +1634,29 @@ class MainWindow(QMainWindow):
         self.notification_service.stop_alarm()
 
         if dialog.should_restart() and task:
-            # Create new task with same settings
-            new_task = self.task_manager.create_task(
-                name=task.name,
-                notes=task.notes,
-                duration_seconds=task.duration_seconds,
-                category_id=task.category_id,
-            )
-            # Carry progress into the next interval without changing history.
-            if task.parent_id is not None:
-                parent = self.timer_engine.get_task(task.parent_id)
-                new_task.parent_id = parent.id
-                new_task.display_order = task.display_order
-                with self.db.connection:
-                    self.task_repo.write(replace(task, parent_id=None))
-                    self.task_repo.write(new_task)
-                parent.subtasks[parent.subtasks.index(task)] = new_task
-                task.parent_id = None
-                self.task_manager.start_task(new_task.id)
-                self._rebuild_timer_cards()
-                return
-            new_task.subtasks = [replace(item, id=None, parent_id=new_task.id)
-                                 for item in task.subtasks]
-            self.task_repo.save_items(new_task)
-            self._remove_timer_card(task.id)
-            self._start_new_timer(new_task)
+            self.restart_interval(task)
+        elif task.parent_id is not None:
+            self._rebuild_timer_cards()
         else:
-            if task.parent_id is not None:
-                self._rebuild_timer_cards()
-                return
-            # Remove completed card
+            self._release_children(task)
             self._remove_timer_card(task.id)
+
+    def restart_interval(self, task):
+        roots = self.board.roots()
+        parent = next((node for root in roots for node in root.walk()
+                       if node.id == task.parent_id), None)
+        new = self.task_manager.next_interval(task, parent)
+        if not parent:
+            roots[roots.index(task)] = new
+        if task.id in self.board.expansion:
+            self.board.expansion.add(new.id)
+        if task.id in self.board.drafts:
+            self.board.drafts[new.id] = self.board.drafts.pop(task.id)
+        self.board.forget(task.id)
+        self.board.save_later()
+        self._rebuild_timer_cards(roots)
+        if not parent:
+            self._move_card_to_front(new.id)
 
     _UI_SCALES = [("小", "0.9"), ("标准", "1.0"), ("大", "1.15"), ("特大", "1.3")]
 

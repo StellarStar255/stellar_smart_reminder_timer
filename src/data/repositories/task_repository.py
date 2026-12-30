@@ -20,14 +20,12 @@ class TaskRepository:
                    WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)"""
             ).fetchone()[0]
             self.write(task)
-            for child in task.subtasks:
-                child.parent_id = task.id
-                self.write(child)
+            self.write_descendants(task)
         return task
 
     def write(self, task: Task):
         """Save one row inside the caller's transaction. Never rewrite descendants."""
-        values = task.to_dict()
+        values = task.to_dict(children=False)
         del values["subtasks"], values["id"]
         if task.id is None:
             fields = ", ".join(values)
@@ -44,21 +42,31 @@ class TaskRepository:
         with self.db.connection:
             self.write(task)
 
+    def write_descendants(self, root):
+        for parent in root.walk():
+            for index, child in enumerate(parent.subtasks):
+                child.parent_id = parent.id
+                child.display_order = index
+                self.write(child)
+
     def save_items(self, task):
         with self.db.connection:
             existing = {row[0] for row in self.db.execute(
                 "SELECT id FROM tasks WHERE parent_id=? AND checklist_only", (task.id,))}
-            for index, item in enumerate(task.subtasks):
-                item.display_order = index
-                self.write(item)
-                existing.discard(item.id)
+            self.write_descendants(task)
+            existing.difference_update(item.id for item in task.subtasks)
             for removed in existing:
                 self.db.execute("DELETE FROM tasks WHERE id=?", (removed,))
 
     def delete(self, task_id: int):
         """Delete a task."""
         with self.db.connection:
-            self.db.execute("DELETE FROM tasks WHERE parent_id=? AND checklist_only", (task_id,))
+            root = self.get_by_id(task_id)
+            if root:
+                for node in reversed(list(root.walk())[1:]):
+                    if not node.checklist_only:
+                        raise ValueError("请先移出计时任务")
+                    self.db.execute("DELETE FROM tasks WHERE id=?", (node.id,))
             self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
 
     def get_by_id(self, task_id: int) -> Optional[Task]:
@@ -181,13 +189,24 @@ class TaskRepository:
         )
         self.db.commit()
 
+    @staticmethod
+    def _node(row):
+        return Task.from_dict(dict(row, notes=row["notes"] or "", subtasks=[]))
+
     def _row_to_task(self, row) -> Task:
-        """Convert database row to Task object."""
-        data = dict(row)
-        data["notes"] = data["notes"] or ""
-        data["subtasks"] = []
-        task = Task.from_dict(data)
-        if task.parent_id is None:
-            task.subtasks = [self._row_to_task(child) for child in self.db.execute(
-                "SELECT * FROM tasks WHERE parent_id=? ORDER BY display_order, id", (task.id,))]
-        return task
+        root = self._node(row)
+        nodes = {root.id: root}
+        rows = self.db.execute("""
+            WITH RECURSIVE branch(id) AS (
+                SELECT ?
+                UNION
+                SELECT t.id FROM tasks t JOIN branch b ON t.parent_id=b.id
+            )
+            SELECT t.* FROM tasks t JOIN branch b ON t.id=b.id
+            WHERE t.id != ? ORDER BY t.display_order, t.id
+        """, (root.id, root.id))
+        children = [self._node(child) for child in rows]
+        nodes.update((child.id, child) for child in children)
+        for child in children:
+            nodes[child.parent_id].subtasks.append(child)
+        return root

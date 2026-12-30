@@ -95,6 +95,7 @@ def main():
     # Create and show main window
     window = MainWindow(db)
     app.aboutToQuit.connect(window.task_manager.save_timers)
+    app.aboutToQuit.connect(window.board.save_state)
     window.show()
 
     # Handle macOS Dock icon click to reshow window

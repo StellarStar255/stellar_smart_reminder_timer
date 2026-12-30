@@ -1,8 +1,9 @@
-"""One level of checklist items owned by a timer."""
+"""A flat view of the visible branches of a task tree."""
 
+from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
+    QHBoxLayout, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
 )
 
 from src.models.task import Task, TaskStatus
@@ -12,14 +13,20 @@ from .task_drag import TaskHandle
 class SubtaskList(QWidget):
     toggle_timer = pyqtSignal(int)
     promote = pyqtSignal(int)
-    changed = pyqtSignal(int)
     reveal_input = pyqtSignal(QWidget)
 
     def __init__(self, task: Task, compact: bool):
         super().__init__()
         self.task = task
         self.compact = compact
+        self.board = None
+        self.expanded = set()
+        self.drafts = {}
+        self.scope = self.entry_parent = task
         self.handles = []
+        self.branches = {}
+        self.lines = []
+        self.actions = []
         self.controls = {}
         self.preview = False
         self.setObjectName("subtasks")
@@ -36,9 +43,18 @@ class SubtaskList(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(52 if compact else 0, 0, 0, 0)
         layout.setSpacing(4)
+        self.back = QPushButton()
+        self.back.hide()
+        self.back.clicked.connect(lambda: self.focus_branch(self.task))
+        layout.addWidget(self.back)
         self.rows = QVBoxLayout()
         self.rows.setSpacing(2)
         layout.addLayout(self.rows)
+        self.destination = QPushButton()
+        self.destination.hide()
+        self.destination.clicked.connect(lambda: self.focus_branch(self.entry_parent))
+        self.destination.setToolTip("聚焦正在添加子任务的分支")
+        layout.addWidget(self.destination)
         entry = QHBoxLayout()
         entry.setSpacing(4)
         self.input = QLineEdit()
@@ -62,8 +78,8 @@ class SubtaskList(QWidget):
         self.collapse_btn.clicked.connect(self._collapse)
         entry.addWidget(self.collapse_btn)
         layout.addLayout(entry)
-        for item in task.subtasks:
-            self._append_row(item)
+        self.input.textChanged.connect(self._draft)
+        self.input.setAcceptDrops(False)
         self.hide()
         self._summary()
 
@@ -93,6 +109,8 @@ class SubtaskList(QWidget):
 
     def set_card_hovered(self, hovered: bool):
         self._hovered = hovered
+        for action in self.actions:
+            action.setVisible(hovered)
         for handle in self.handles:
             handle.setText("⠿" if hovered else "")
         self._sync_toggle_visibility()
@@ -102,32 +120,96 @@ class SubtaskList(QWidget):
             self._hovered or self.toggle.isChecked() or bool(self.task.subtasks)
         )
 
-    def _summary(self):
-        items = self.task.subtasks
-        arrow = "▾" if self.toggle.isChecked() else "▸"
-        if items:
-            self.toggle.setText(f"{arrow} 子任务 {sum(i.done for i in items)}/{len(items)}")
-        else:
-            self.toggle.setText("▾ 子任务" if self.toggle.isChecked() else "＋ 子任务")
+    def bind(self, board):
+        self.board = board
+        self.expanded = board.expansion
+        self.drafts = board.drafts
+        self._entry(self.task)
+        self.render()
+        self.preview = True
+        self.toggle.setChecked(self.task.id in self.expanded)
+        self.preview = False
 
-        running = sum(i.status == TaskStatus.RUNNING for i in items)
-        if running:
-            self.toggle.setText(self.toggle.text() + f" · ▶ {running}")
-        elif items and all(i.done for i in items):
-            self.toggle.setText(self.toggle.text() + " ✓")
+    def _draft(self, value):
+        if value:
+            self.drafts[self.entry_parent.id] = value
+        else:
+            self.drafts.pop(self.entry_parent.id, None)
+        if self.board:
+            self.board.save_later()
+
+    def _entry(self, parent):
+        self.entry_parent = parent
+        self.destination.setText(f"添加到「{parent.name[:12]}」")
+        self.destination.setVisible(parent is not self.scope)
+        self.input.setText(self.drafts.get(parent.id, ""))
+        self.input.setPlaceholderText("输入子任务" if parent is self.task else f"添加到「{parent.name}」")
+        self.collapse_btn.setText("收起" if parent is self.scope else "返回")
+
+    def focus_branch(self, item):
+        self.scope = item
+        self.back.setText(f"‹ 返回全部 · {item.name[:10]}")
+        self.back.setVisible(item is not self.task)
+        self._entry(item)
+        self.render()
+
+    def reveal(self, ids):
+        nodes = {t.id: t for t in self.task.walk()}
+        path = set()
+        for key in ids:
+            while key in nodes and key not in path:
+                path.add(key)
+                key = nodes[key].parent_id
+        if not path:
+            return
+        if self.scope is not self.task and not set(ids).issubset({t.id for t in self.scope.walk()}):
+            self.focus_branch(self.task)
+        if path - self.expanded:
+            self.expanded.update(path)
+            self.render()
+            self.board.save_later()
+        self.toggle.setChecked(True)
+
+    def branch(self, item):
+        if item.id in self.expanded:
+            self.expanded.discard(item.id)
+        else:
+            self.expanded.add(item.id)
+        self.board.save_later()
+        self.render()
+
+    def _summary(self):
+        counts = self.task.counts()
+        done, total, running = counts[self.task.id]
+        arrow = "▾" if self.toggle.isChecked() else "▸"
+        text = f"{arrow} 子任务 {done}/{total}" if total else ("▾ 子任务" if self.toggle.isChecked() else "＋ 子任务")
+        self.toggle.setText(text + (f" · ▶ {running}" if running else " ✓" if total and done == total else ""))
+        for key, button in self.branches.items():
+            if key not in counts:
+                continue
+            d, n, r = counts[key]
+            arrow = "▾" if key in self.expanded else "▸"
+            button.setText(f"{arrow} {d}/{n}" + (" ▶" if r else ""))
         self._sync_toggle_visibility()
 
-    def refresh_timer(self, item):
-        button = self.controls[item.id]
-        running = item.status == TaskStatus.RUNNING
-        button.setText("✓ 已完成" if item.done else
-                       ("Ⅱ " if running else "▶ ") + item.format_remaining())
-        button.setEnabled(not item.done)
-        button.setToolTip("已完成" if item.done else "暂停" if running else "继续")
-        self._summary()
+    def refresh_timer(self, item, summary=True):
+        button = self.controls.get(item.id)
+        if button:
+            running = item.status == TaskStatus.RUNNING
+            button.setText("✓ 已完成" if item.done else
+                           ("Ⅱ " if running else "▶ ") + item.format_remaining())
+            button.setEnabled(not item.done)
+            button.setToolTip("已完成" if item.done else "暂停" if running else "继续")
+        if summary:
+            self._summary()
 
     def _collapse(self):
-        self.toggle.setChecked(False)
+        if self.entry_parent is not self.scope:
+            self._entry(self.scope)
+        elif self.scope is not self.task:
+            self.focus_branch(self.task)
+        else:
+            self.toggle.setChecked(False)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -139,6 +221,9 @@ class SubtaskList(QWidget):
     def _expand(self, expanded):
         if not expanded:
             self._reveal_timer.stop()
+        if self.board and not self.preview:
+            (self.expanded.add if expanded else self.expanded.discard)(self.task.id)
+            self.board.save_later()
         self.setVisible(expanded)
         self._summary()
         if expanded and not self.task.subtasks and not self.preview:
@@ -156,13 +241,10 @@ class SubtaskList(QWidget):
         self.input.setFocus()
         self._reveal_timer.start(15)
 
-    def start_adding(self):
+    def start_adding(self, item=None):
+        self._entry(item or self.scope)
         self.toggle.setChecked(True)
         self._focus_input()
-
-    def _save(self):
-        self._summary()
-        self.changed.emit(self.task.id)
 
     def _submit(self):
         if self.input.text():
@@ -175,56 +257,161 @@ class SubtaskList(QWidget):
         if not name:
             self._focus_input()
             return
-        item = self.task.new_item(name)
-        self.task.subtasks.append(item)
-        self._append_row(item)
+        parent = self.entry_parent
+        item = parent.new_item(name)
+        if not self.board.insert(item):
+            return
+        parent.subtasks.append(item)
         self.input.clear()
-        self._save()
+        self.expanded.add(parent.id)
+        self.board.save_later()
+        if parent is self.scope:
+            self._append_row(item, 0)
+        else:
+            self.render()
+        self._summary()
+        self.board.window._apply_task_filters()
         self._focus_input()
 
-    def _append_row(self, item):
+    def render(self):
+        # Keep one layout per visible node, regardless of tree depth.
+        def clear(layout):
+            while layout.count():
+                entry = layout.takeAt(0)
+                if entry.layout():
+                    clear(entry.layout())
+                    entry.layout().deleteLater()
+                elif entry.widget():
+                    widget = entry.widget()
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+        clear(self.rows)
+        self.handles.clear()
+        self.controls.clear()
+        self.branches.clear()
+        self.actions.clear()
+        self.lines.clear()
+        stack = [(node, 0) for node in reversed(self.scope.subtasks)]
+        while stack:
+            item, depth = stack.pop()
+            self._append_row(item, depth)
+            if item.id in self.expanded:
+                stack.extend((child, depth+1) for child in reversed(item.subtasks))
+        self._summary()
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(QColor(135, 140, 150, 100))
+        for parent, handle in self.lines:
+            x = parent.geometry().center().x()
+            y = handle.geometry().center().y()
+            painter.drawLine(x, parent.geometry().bottom(), x, y)
+            painter.drawLine(x, y, handle.x(), y)
+
+    def _menu(self, item, widget, pos):
+        menu = QMenu(self)
+        add = menu.addAction("添加子任务")
+        focus = menu.addAction("聚焦此任务")
+        lift = menu.addAction("移为独立任务")
+        timer = menu.addAction("启用独立计时" if item.checklist_only else "编辑计时器")
+        timer.setEnabled(not item.done)
+        remove = menu.addAction("删除任务")
+        action = menu.exec(widget.mapToGlobal(pos))
+        if action == add:
+            self.start_adding(item)
+        elif action == focus:
+            self.focus_branch(item)
+        elif action == lift:
+            self.promote.emit(item.id)
+        elif action == timer:
+            self.board.edit_timer(item)
+        elif action == remove:
+            self.board.delete(item)
+
+    def _append_row(self, item, depth):
         row = QHBoxLayout()
+        step = 16 if self.compact else 12
+        max_indent = 240 if self.compact else 60
+        row.setContentsMargins(min(step*depth, max_indent), 0, 0, 0)
         check = QPushButton()
         check.setObjectName("check")
         check.setCheckable(True)
         check.setFixedSize(16, 16)
         check.setChecked(item.done)
         check.setToolTip("标记完成或撤销完成")
+        if item.completed_at is not None:
+            check.setEnabled(False)
+            check.setToolTip("本次计时已完成并记录")
         handle = TaskHandle(item)
-        self.handles.append(handle)
+        handle.depth = depth
         handle.setText("⠿" if self._hovered else "")
+        if depth:
+            self.lines.append((self._ancestors[depth-1], handle))
+        else:
+            self._ancestors = {}
+        self._ancestors[depth] = handle
+        self.handles.append(handle)
         prefix = QHBoxLayout()
         prefix.setSpacing(2)
         prefix.addWidget(handle)
+        if item.subtasks:
+            branch = QPushButton()
+            branch.setToolTip("展开或收起 · 已完成的末级任务 / 总数")
+            branch.clicked.connect(lambda: self.branch(item))
+            self.branches[item.id] = branch
+            prefix.addWidget(branch)
         prefix.addWidget(check)
         row.addLayout(prefix)
         row.setSpacing(3)
         edit = QLineEdit(item.name)
-        edit.setMinimumWidth(30)
+        edit.setMinimumWidth(26)
+        edit.setAcceptDrops(False)
         edit.setProperty("item", True)
         edit.setToolTip(item.name)
         edit.setCursorPosition(0)
         row.addWidget(edit, 1)
-        remove = QPushButton("×")
+        handle.editor = edit
+        for widget in (handle, edit):
+            widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            widget.customContextMenuRequested.connect(lambda pos, w=widget: self._menu(item, w, pos))
+        add = QPushButton("＋")
+        add.setFixedSize(18, 24)
+        add.setToolTip("添加子任务")
+        add.clicked.connect(lambda: self.start_adding(item))
+        more = QPushButton("⋯")
+        more.setFixedSize(18, 24)
+        more.setToolTip("聚焦、计时、移出或删除")
+        more.clicked.connect(lambda: self._menu(item, more, more.rect().bottomLeft()))
+        for action in (add, more):
+            policy = action.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            action.setSizePolicy(policy)
+            action.setVisible(self._hovered)
+            self.actions.append(action)
+            row.addWidget(action)
+        remove = QPushButton("×" if item.checklist_only else "↗")
         remove.setObjectName("remove")
-        remove.setFixedSize(24, 24)
-        remove.setToolTip("删除子任务")
+        remove.setFixedSize(18, 24)
+        remove.setToolTip("删除子任务" if item.checklist_only else "移为独立任务")
+        if item.checklist_only:
+            remove.clicked.connect(lambda: self.board.delete(item))
+        else:
+            remove.clicked.connect(lambda: self.promote.emit(item.id))
         row.addWidget(remove)
         self.rows.addLayout(row)
         if not item.checklist_only:
-            check.hide()
-            remove.setText("↗")
-            remove.setToolTip("移为独立任务")
-            remove.clicked.connect(lambda: self.promote.emit(item.id))
             button = QPushButton()
             button.setFixedHeight(22)
             button.clicked.connect(lambda: self.toggle_timer.emit(item.id))
             self.controls[item.id] = button
             if self.compact:
-                row.insertWidget(row.count()-1, button)
+                row.insertWidget(2, button)
             else:
-                self.rows.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
-            self.refresh_timer(item)
+                self.rows.addWidget(button, alignment=Qt.AlignmentFlag.AlignRight)
+            self.refresh_timer(item, summary=False)
 
         def style_name():
             check.setText("✓" if item.done else "")
@@ -237,9 +424,10 @@ class SubtaskList(QWidget):
             edit.style().polish(edit)
 
         def toggle(checked):
-            item.status = TaskStatus.COMPLETED if checked else TaskStatus.PENDING
+            self.board.complete(item, checked)
+            check.setChecked(item.done)
             style_name()
-            self._save()
+            self._summary()
 
         def rename():
             name = edit.text().strip() or item.name
@@ -247,28 +435,12 @@ class SubtaskList(QWidget):
             edit.setCursorPosition(0)
             edit.setToolTip(name)
             if name != item.name:
-                item.name = name
-                check.setAccessibleName(name)
-                self._save()
-
-        def delete():
-            if QMessageBox.question(self, "删除子任务", f"删除「{item.name}」？",
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return
-            # Identical names and completion states are allowed.
-            index = self.handles.index(handle)
-            self.handles.pop(index)
-            self.task.subtasks.pop(index)
-            self.rows.removeItem(row)
-            for widget in (handle, check, edit, remove):
-                widget.hide()
-                widget.deleteLater()
-            row.deleteLater()
-            self._save()
+                if self.board.rename(item, name):
+                    check.setAccessibleName(name)
+                else:
+                    edit.setText(item.name)
+                    edit.setToolTip(item.name)
 
         style_name()
-        check.toggled.connect(toggle)
+        check.clicked.connect(toggle)
         edit.editingFinished.connect(rename)
-        if item.checklist_only:
-            remove.clicked.connect(delete)

@@ -35,6 +35,8 @@ class TestSubtasks(unittest.TestCase):
             window = MainWindow(self.db)
         window.show()
         self.addCleanup(window.deleteLater)
+        self.addCleanup(window.board.save_timer.stop)
+        self.addCleanup(window.timer_engine.stop_all)
         self.addCleanup(window.hide)
         QTest.qWait(40)
         return window
@@ -465,3 +467,168 @@ class TestSubtasks(unittest.TestCase):
             notify.assert_called_once()
         self.assertEqual(task.elapsed_seconds, 21)
         self.assertFalse(timer.isActive())
+
+    def tree(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        panel = w._timer_cards[1].checklist
+        panel.start_adding()
+        for value in ("展柜", "海报"):
+            panel.input.setText(value)
+            panel._add()
+        branch, leaf = panel.task.subtasks
+        panel.start_adding(branch)
+        panel.input.setText("古地图")
+        panel._add()
+        w.board.apply(Move(2, branch.id, 1))
+        return w, w._timer_cards[1].checklist, branch, leaf
+
+    def test_tree_focus_search_drafts_and_restoration(self):
+        w, panel, branch, leaf = self.tree()
+        panel.start_adding(branch)
+        panel.input.setText("未提交的说明")
+        QTest.keyClick(panel.input, Qt.Key.Key_Escape)
+        self.assertIs(panel.entry_parent, panel.task)
+        panel.focus_branch(branch)
+        self.assertEqual(len(panel.handles), 2)
+        self.assertEqual(panel.input.text(), "未提交的说明")
+        panel.back.click()
+        panel.branches[branch.id].click()
+        self.assertEqual(len(panel.handles), 2)
+        w.task_search_input.setText("古地图")
+        self.assertEqual(len(panel.handles), 4)
+        w.task_search_input.clear()
+        w.board.save_state()
+        self.assertNotIn("task_tree_view", w._collect_config_data()["settings"])
+        w.hide()
+        restored = self.window()
+        restored_panel = restored._timer_cards[1].checklist
+        self.assertTrue(restored_panel.isVisible())
+        self.assertEqual(len(restored_panel.handles), 4)
+        restored_panel.start_adding(restored_panel.task.subtasks[0])
+        self.assertEqual(restored_panel.input.text(), "未提交的说明")
+        self.assertEqual(len(self.repo.get_by_id(branch.id).subtasks), 2)
+
+    def test_leaf_counts_and_completion_choices(self):
+        w, panel, branch, leaf = self.tree()
+        w._on_card_toggle(2)
+        self.assertIn("0/3", panel.toggle.text())
+        with patch.object(w.board, "choose", return_value=0):
+            panel.findChildren(QPushButton, "check")[0].click()
+        self.assertFalse(branch.done)
+        with patch.object(w.board, "choose", return_value=1):
+            panel.findChildren(QPushButton, "check")[0].click()
+        self.assertTrue(branch.done)
+        self.assertTrue(w.timer_engine._timers[2].isActive())
+        self.assertIn("0/3", panel.toggle.text())
+        with patch.object(w.board, "choose", return_value=2):
+            w.board.complete(panel.task, True)
+        self.assertFalse(w.timer_engine._timers[2].isActive())
+        self.assertTrue(all(t.done for t in self.repo.get_active()[0].walk()))
+        self.assertIn("3/3", w._timer_cards[1].checklist.toggle.text())
+
+    def test_group_delete_keep_children_or_remove_all(self):
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                if not keep:
+                    # Use the remaining root and start a fresh nested branch.
+                    p = w._timer_cards[1].checklist
+                    p.start_adding()
+                    p.input.setText("标签")
+                    p._add()
+                    branch = p.task.subtasks[-1]
+                    from src.core.task_moves import Move
+                    w.board.apply(Move(2, branch.id, 0))
+                else:
+                    w, p, branch, leaf = self.tree()
+                    w._on_card_toggle(2)
+                with patch.object(w.board, "choose", return_value=1 if keep else 2):
+                    w.board.delete(branch)
+                self.assertIsNone(self.repo.get_by_id(branch.id))
+                self.assertEqual(w.board.roots(), self.repo.get_active())
+                if keep:
+                    self.assertEqual(self.repo.get_by_id(2).parent_id, 1)
+                    self.assertTrue(w.timer_engine._timers[2].isActive())
+                else:
+                    self.assertIsNone(self.repo.get_by_id(2))
+                    self.assertIsNone(w.timer_engine.get_task(2))
+
+    def test_nested_timer_restart_inside_plain_parent(self):
+        w, panel, branch, leaf = self.tree()
+        timer = w.timer_engine.get_task(2)
+        timer.duration_seconds = 18
+        panel.start_adding(timer)
+        panel.input.setText("彩印")
+        panel._add()
+        key = timer.subtasks[0].id
+        with patch.object(w.notification_service, "_start_continuous_alarm"), \
+                patch.object(w.notification_service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = True
+            w._on_card_toggle(2)
+            w.timer_engine._on_tick(2)
+        new = branch.subtasks[1]
+        self.assertNotEqual(new.id, 2)
+        self.assertEqual(new.parent_id, branch.id)
+        self.assertEqual(new.subtasks[0].id, key)
+        self.assertTrue(w.timer_engine._timers[new.id].isActive())
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_history").fetchone()[0], 1)
+
+    def test_deep_timer_restart_and_stop(self):
+        w, panel, branch, leaf = self.tree()
+        w._on_card_toggle(2)
+        w.task_manager.save_timers()
+        w.timer_engine.stop_all()
+        w.hide()
+        restored = self.window()
+        self.assertTrue(restored.timer_engine._timers[2].isActive())
+        restored._on_card_stop(1)
+        self.assertIn(branch.id, restored._timer_cards)
+        self.assertTrue(restored.timer_engine._timers[2].isActive())
+        self.assertEqual(self.repo.get_by_id(2).parent_id, branch.id)
+        self.assertIsNone(self.repo.get_by_id(branch.id).parent_id)
+
+    def test_branch_target_and_horizontal_drag_both_views(self):
+        from src.core.task_moves import Move
+        from PyQt6.QtCore import QPoint
+        w, panel, branch, leaf = self.tree()
+        w.resize(1100, 950)
+        board = w.board
+        for container in (w.timer_container, w.list_container):
+            panel = w._timer_cards[1].checklist
+            QTest.qWait(80)
+            board.container = container
+            board.source_id = leaf.id
+            line = panel.handles[-1]
+            board.locate(line.mapTo(container, line.rect().center()+QPoint(24, 0)))
+            self.assertEqual(board.target, Move(leaf.id, branch.id, 2))
+            board.source_id = 2
+            timer = next(h for h in panel.handles if h.item.id == 2)
+            board.locate(timer.mapTo(container, timer.rect().center()+QPoint(-20, 0)))
+            self.assertEqual(board.target, Move(2, 1, 1))
+            board.source_id = branch.id
+            board.locate(timer.mapTo(container, timer.rect().center()))
+            self.assertIsNone(board.target)
+            board.reset()
+            w._toggle_view_mode()
+
+    def test_plain_branch_enable_timer_and_restore(self):
+        w, panel, branch, leaf = self.tree()
+        with patch("src.ui.components.timer_card.EditTimerDialog") as dialog:
+            dialog.return_value.get_result.return_value = dict(
+                name="古籍陈列", duration_seconds=900, category_id=1)
+            w.board.edit_timer(branch)
+        self.assertFalse(branch.checklist_only)
+        self.assertEqual(branch.status, TaskStatus.PAUSED)
+        self.assertIs(w.timer_engine.get_task(branch.id), branch)
+        panel.controls[branch.id].click()
+        panel.controls[2].click()
+        self.assertIn("▶ 2", panel.toggle.text())
+        w.task_manager.save_timers()
+        w.timer_engine.stop_all()
+        w.hide()
+        restored = self.window()
+        self.assertEqual(restored.timer_engine.running_count, 2)
+        self.assertEqual(restored.timer_engine.get_task(2).parent_id, branch.id)
+        self.assertEqual(restored.timer_engine.get_task(branch.id).duration_seconds, 900)

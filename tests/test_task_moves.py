@@ -65,9 +65,44 @@ class TaskHierarchyTests(unittest.TestCase):
         self.assertEqual(roots, self.repo.get_active())
         self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 3)
 
-    def test_reject_cycles_and_nested_parents(self):
+    def test_move_subtree_and_reject_cycles(self):
         roots = self.moves.move(self.repo.get_active(), Move(3, 1, 0))
-        for move in [Move(1, 1, 0), Move(1, 2, 0), Move(1, 3, 0), Move(2, 3, 0)]:
+        roots = self.moves.move(roots, Move(1, 2, 0))
+        self.assertEqual([t.id for t in roots[0].walk()], [2, 1, 3])
+        self.assertEqual([t.id for t in self.repo.get_by_id(1).walk()], [1, 3])
+        for move in [Move(1, 1, 0), Move(1, 3, 0), Move(2, 3, 0)]:
             with self.assertRaises(ValueError):
                 self.moves.move(roots, move)
         self.assertEqual(roots, self.repo.get_active())
+
+    def test_deep_branch_move_delete_and_reopen(self):
+        root = Task("天文图册", 60, 1, status=TaskStatus.PAUSED)
+        parent = root
+        for i in range(1100):
+            child = parent.new_item(f"图层{i}", done=i == 1099)
+            parent.subtasks.append(child)
+            parent = child
+        self.repo.create(root)
+        self.db.close()
+        roots = self.repo.get_active()
+        roots = self.moves.move(roots, Move(root.id, 2, 0))
+        branch = self.repo.get_by_id(2)
+        self.assertEqual(len(list(branch.walk())), 1102)
+        self.assertEqual(branch.counts()[2], (1, 1, 0))
+        self.assertEqual(len(list(Task.from_dict(branch.to_dict()).walk())), 1102)
+        with self.assertRaises(ValueError):
+            self.moves.move(roots, Move(2, parent.id, 0))
+        roots = self.moves.undo(roots)
+        self.moves.delete(roots, roots[-1], keep=False)
+        self.assertIsNone(self.repo.get_by_id(parent.id))
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_nested_delete_failure_is_atomic(self):
+        roots = self.moves.move(self.repo.get_active(), Move(3, 2, 0))
+        roots = self.moves.move(roots, Move(2, 1, 0))
+        self.db.execute("""CREATE TRIGGER reject_delete BEFORE DELETE ON tasks
+            WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
+        with self.assertRaises(sqlite3.Error):
+            self.moves.delete(roots, roots[0].subtasks[0], keep=False)
+        self.assertEqual(roots, self.repo.get_active())
+        self.assertEqual([n.id for n in roots[0].walk()], [1, 2, 3])

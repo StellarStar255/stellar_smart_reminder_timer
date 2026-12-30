@@ -10,6 +10,7 @@ from src.models import Task, TaskStatus, Preset
 from src.data.database import Database
 from src.data.repositories import TaskRepository, CategoryRepository, PresetRepository
 from src.core.timer_engine import TimerEngine
+from src.core.task_moves import PROMOTED_SECONDS
 
 
 class TaskManager(QObject):
@@ -140,15 +141,20 @@ class TaskManager(QObject):
 
     def load_active_tasks(self):
         """Resume previously running timers without counting time outside the app."""
-        # A shutdown between recording a completion and closing its card must
-        # not strand a running child behind an archived parent.
-        with self.db.connection:
-            self.db.execute("""UPDATE tasks SET parent_id=NULL
-                WHERE status IN ('running','paused') AND parent_id IN
-                (SELECT id FROM tasks WHERE status IN ('completed','cancelled') AND NOT pinned)""")
+        # Recover a branch if the app quit while its root's alarm was open.
+        for row in self.db.execute("""
+                WITH RECURSIVE ancestors(id,parent_id) AS (
+                    SELECT id,parent_id FROM tasks WHERE status IN ('running','paused')
+                    UNION
+                    SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id
+                )
+                SELECT t.id FROM ancestors a JOIN tasks t ON t.id=a.id
+                WHERE t.parent_id IS NULL AND t.status IN ('completed','cancelled') AND NOT t.pinned
+                """).fetchall():
+            self.release_timers(self.task_repo.get_by_id(row[0]))
         active_tasks = self.task_repo.get_active()
         for root in active_tasks:
-            for task in [root, *root.subtasks]:
+            for task in root.walk():
                 if task.checklist_only:
                     continue
                 self.timer_engine.add_task(task)
@@ -165,21 +171,59 @@ class TaskManager(QObject):
 
     def release_timers(self, parent):
         """Keep independent timers accessible after their parent leaves the board."""
-        timers = [t for t in parent.subtasks if not t.checklist_only]
+        timers = [child for child in parent.subtasks
+                  if any(not node.checklist_only for node in child.walk())]
         if not timers:
             return []
+        changes = []
         with self.db.connection:
             order = self.db.execute("""SELECT COALESCE(MAX(display_order),-1)+1 FROM tasks
                 WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)""").fetchone()[0]
             for i, item in enumerate(timers):
-                self.task_repo.write(replace(item, parent_id=None, display_order=order+i,
-                                             pinned=item.done))
-        for i, item in enumerate(timers):
-            item.parent_id = None
-            item.display_order = order+i
-            item.pinned = item.done
-        parent.subtasks = [t for t in parent.subtasks if t.checklist_only]
+                copy = replace(item, parent_id=None, display_order=order+i, pinned=item.done)
+                if item.checklist_only:
+                    copy.checklist_only = False
+                    copy.duration_seconds = PROMOTED_SECONDS
+                    copy.status = TaskStatus.COMPLETED if item.done else TaskStatus.PAUSED
+                self.task_repo.write(copy)
+                changes.append((item, copy))
+        for item, copy in changes:
+            vars(item).update(vars(copy))
+            self.timer_engine.add_task(item)
+        released = {t.id for t in timers}
+        parent.subtasks = [t for t in parent.subtasks if t.id not in released]
         return timers
+
+    def next_interval(self, task, parent):
+        """Transfer live branches without duplicating timers or changing their IDs."""
+        new = Task(task.name, task.duration_seconds, task.category_id, notes=task.notes,
+                   parent_id=task.parent_id, display_order=task.display_order,
+                   status=TaskStatus.PAUSED)
+        snapshots = []
+        with self.db.connection:
+            self.task_repo.write(new)
+            self.task_repo.write(replace(task, parent_id=None))
+            for child in task.subtasks:
+                self.task_repo.write(replace(child, parent_id=new.id))
+            # Save a separate checklist snapshot on the historical interval.
+            pairs = [(task, snapshots, task.id)]
+            while pairs:
+                original, children, key = pairs.pop()
+                for node in original.subtasks:
+                    if node.checklist_only:
+                        clone = replace(node, id=None, parent_id=key, subtasks=[])
+                        self.task_repo.write(clone)
+                        children.append(clone)
+                        pairs.append((node, clone.subtasks, clone.id))
+        if parent:
+            parent.subtasks[parent.subtasks.index(task)] = new
+        new.subtasks, task.subtasks = task.subtasks, snapshots
+        for child in new.subtasks:
+            child.parent_id = new.id
+        task.parent_id = None
+        self.timer_engine.add_task(new)
+        self.start_task(new.id)
+        return new
 
     def _on_timer_completed(self, task_id: int):
         """Handle timer completion."""

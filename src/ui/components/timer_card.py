@@ -340,6 +340,8 @@ class TimerCard(QFrame):
         # Set size policy
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setFixedWidth(200)
+        self.checklist.toggle.toggled.connect(
+            lambda opened: self.setFixedWidth(300 if opened else 200))
 
     def _update_display(self):
         """Update the display based on current task state."""
@@ -373,7 +375,7 @@ class TimerCard(QFrame):
             status = "已完成"
             self.stop_btn.setText("收起")
             self.stop_btn.setEnabled(True)
-            self.checklist.toggle.hide()
+
         else:
             self.toggle_btn.setText("开始")
             status = ""
@@ -497,7 +499,9 @@ class TimerCard(QFrame):
         """Show right-click context menu for the timer card."""
         menu = QMenu(self)
         add_action = menu.addAction("添加子任务")
-        add_action.setEnabled(not self.task.done)
+        complete = menu.addAction("重新计时" if self.task.completed_at else
+                                  "撤销完成" if self.task.done else "标记完成")
+        delete = menu.addAction("删除任务")
         edit_action = menu.addAction("编辑此计时器")
         copy_name_action = menu.addAction("复制当前名称")
         menu.addSeparator()
@@ -511,6 +515,10 @@ class TimerCard(QFrame):
         action = menu.exec(self.mapToGlobal(pos))
         if action == add_action:
             self.checklist.start_adding()
+        elif action == complete:
+            self.checklist.board.complete(self.task, not self.task.done)
+        elif action == delete:
+            self.checklist.board.delete(self.task)
         elif action == edit_action:
             self.edit_requested.emit(self.task.id)
         elif action == copy_name_action:

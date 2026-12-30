@@ -100,8 +100,40 @@ class Task:
             return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         return f"{minutes:02d}:{seconds:02d}"
 
-    def to_dict(self) -> dict:
-        """Convert task to dictionary for database storage."""
+    def walk(self):
+        """Preorder traversal, independent of Python's recursion limit."""
+        stack = [self]
+        seen = set()
+        while stack:
+            item = stack.pop()
+            if id(item) in seen:
+                raise ValueError("任务关系出现循环")
+            seen.add(id(item))
+            yield item
+            stack.extend(reversed(item.subtasks))
+
+    def counts(self):
+        """Completed leaves, total leaves and running descendants per node."""
+        result = {}
+        for item in reversed(list(self.walk())):
+            done = total = running = 0
+            for child in item.subtasks:
+                d, n, r = result[child.id]
+                done += d if n else int(child.done)
+                total += n or 1
+                running += r + int(child.status == TaskStatus.RUNNING)
+            result[item.id] = done, total, running
+        return result
+
+    def to_dict(self, *, children=True) -> dict:
+        """Serialize one row or the entire tree without recursive calls."""
+        if children and self.subtasks:
+            records = {}
+            for item in reversed(list(self.walk())):
+                record = item.to_dict(children=False)
+                record["subtasks"] = [records[id(child)] for child in item.subtasks]
+                records[id(item)] = record
+            return records[id(self)]
         return {
             'id': self.id,
             'name': self.name,
@@ -115,12 +147,24 @@ class Task:
             'notes': self.notes,
             'display_order': self.display_order,
             'parent_id': self.parent_id, 'checklist_only': self.checklist_only, 'pinned': self.pinned,
-            'subtasks': [item.to_dict() for item in self.subtasks],
+            'subtasks': [],
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> 'Task':
-        """Create task from dictionary."""
+        """Restore nested records, even when depth exceeds the call stack."""
+        root = cls._from_row(data)
+        stack = [(root, data)]
+        while stack:
+            parent, record = stack.pop()
+            for row in record.get("subtasks", []):
+                child = cls._from_row(row)
+                parent.subtasks.append(child)
+                stack.append((child, row))
+        return root
+
+    @classmethod
+    def _from_row(cls, data):
         return cls(
             id=data.get('id'),
             name=data['name'],
@@ -135,5 +179,4 @@ class Task:
             display_order=data.get('display_order', 0),
             parent_id=data.get('parent_id'), checklist_only=bool(data.get('checklist_only')),
             pinned=bool(data.get('pinned')),
-            subtasks=[Task.from_dict(item) for item in data.get('subtasks', [])],
         )
