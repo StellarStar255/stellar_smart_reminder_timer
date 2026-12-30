@@ -657,3 +657,96 @@ class TestSubtasks(unittest.TestCase):
             self.assertEqual(positions(), {key: before[key] for key in (branch.id, leaf.id)})
             panel.branches[branch.id].click()
             self.assertEqual(positions(), before)
+
+    def test_promoted_finished_timer_does_not_reappear_after_restart(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        w.board.apply(Move(2, 1, 0))
+        timer = w.timer_engine.get_task(2)
+        timer.duration_seconds = 18
+        with patch.object(w.notification_service, "_start_continuous_alarm"), \
+                patch.object(w.notification_service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = False
+            w._on_card_toggle(2)
+            w.timer_engine._on_tick(2)
+        w.board.apply(Move(2, None, 1))
+        self.assertTrue(timer.pinned)
+        w.restart_interval(timer)
+        self.assertFalse(self.repo.get_by_id(timer.id).pinned)
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+        w.timer_engine.stop_all()
+        w.hide()
+        restored = self.window()
+        self.assertNotIn(timer.id, restored._timer_cards)
+        self.assertEqual(len(restored._timer_cards), 2)
+        self.assertEqual(restored.timer_engine.running_count, 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_history").fetchone()[0], 1)
+
+    def test_reorder_keeps_scope_and_draft_but_moving_target_out_resets_entry(self):
+        from src.core.task_moves import Move
+        w, panel, branch, leaf = self.tree()
+        panel.focus_branch(branch)
+        timer = w.timer_engine.get_task(2)
+        panel.start_adding(timer)
+        panel.input.setText("待补充")
+        w.board.apply(Move(timer.id, branch.id, 0))
+        for _ in range(2):
+            panel = w._timer_cards[1].checklist
+            self.assertIs(panel.scope, branch)
+            self.assertIs(panel.entry_parent, timer)
+            self.assertEqual(panel.input.text(), "待补充")
+            w._toggle_view_mode()
+        w.board.apply(Move(timer.id, None, 1))
+        panel = w._timer_cards[1].checklist
+        self.assertIs(panel.entry_parent, branch)
+        self.assertEqual(w._timer_cards[2].checklist.input.text(), "待补充")
+        panel.input.setText("新增")
+        panel._add()
+        self.assertEqual(self.repo.get_by_id(branch.id).subtasks[-1].name, "新增")
+        self.assertFalse(self.repo.get_by_id(2).subtasks)
+
+    def test_deep_indentation_and_room_for_names(self):
+        w = self.window()
+        w.resize(1100, 900)
+        panel = w._timer_cards[1].checklist
+        panel.start_adding()
+        for i in range(15):
+            panel.input.setText(f"层次 {i}")
+            panel._add()
+            panel.start_adding(panel.entry_parent.subtasks[-1])
+        for _ in range(2):
+            QTest.qWait(80)
+            panel = w._timer_cards[1].checklist
+            positions = [h.editor.x() for h in panel.handles]
+            self.assertEqual(len(positions), 15)
+            self.assertTrue(all(x < y for x, y in zip(positions, positions[1:])))
+            self.assertTrue(all(h.editor.width() >= 60 for h in panel.handles))
+            w._toggle_view_mode()
+
+    def test_automatic_promotion_inherits_current_owner_category(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        source, target = w.board.roots()
+        target.category_id = 2
+        self.repo.update(target)
+        panel = w._timer_cards[source.id].checklist
+        panel.start_adding()
+        for name in ("画册", "色卡"):
+            panel.input.setText(name)
+            panel._add()
+        branch, leaf = source.subtasks
+        w.board.apply(Move(branch.id, target.id, 0))
+        w.board.apply(Move(leaf.id, branch.id, 0))
+        w.board.apply(Move(source.id, branch.id, 1))
+        with patch("src.ui.components.timer_card.EditTimerDialog") as dialog:
+            dialog.return_value.exec.return_value = False
+            w.board.edit_timer(leaf)
+            self.assertEqual(dialog.call_args.args[0].category_id, target.category_id)
+        w._on_card_stop(target.id)
+        self.assertEqual(self.repo.get_by_id(branch.id).category_id, target.category_id)
+        with patch.object(w.board, "choose", return_value=1):
+            w.board.delete(branch)
+        self.assertEqual(self.repo.get_by_id(leaf.id).category_id, target.category_id)
+        self.assertEqual(self.repo.get_by_id(source.id).category_id, 1)
+        self.assertEqual(w.board.roots(), self.repo.get_active())

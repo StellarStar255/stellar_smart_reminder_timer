@@ -907,6 +907,7 @@ class MainWindow(QMainWindow):
 
         if tasks is None:
             tasks = [card.task for card in old_cards]
+        panels = {card.task.id: card.checklist for card in old_cards}
         self._timer_cards.clear()
         for card in old_cards:
             card.hide()
@@ -915,6 +916,9 @@ class MainWindow(QMainWindow):
 
         for task in tasks:
             self._create_timer_card(task, refresh=False)
+            previous = panels.get(task.id)
+            if previous:
+                self._timer_cards[task.id].checklist.restore_context(previous)
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
 

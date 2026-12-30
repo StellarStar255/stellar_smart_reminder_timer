@@ -8,12 +8,27 @@ from src.models import TaskStatus
 PROMOTED_SECONDS = 20 * 60
 
 
+def as_timer(item, owner):
+    """Plain checklist items inherit the nearest timer's category on conversion."""
+    if not item.checklist_only:
+        return item
+    return replace(item, checklist_only=False, category_id=owner.category_id,
+                   duration_seconds=PROMOTED_SECONDS,
+                   status=TaskStatus.COMPLETED if item.done else TaskStatus.PAUSED)
+
+
+def timer_owner(tasks, item):
+    while item.checklist_only:
+        item = tasks[item.parent_id]
+    return item
+
+
 @dataclass(frozen=True)
 class Move:
     task_id: int
     parent_id: int | None
     index: int
-    restore_plain: bool = False
+    promotion_categories: tuple[int, int] | None = None  # original, inherited
 
 
 class TaskMoves:
@@ -50,15 +65,14 @@ class TaskMoves:
                     changed[item.id] = replace(item, display_order=order, parent_id=parent)
         moved = changed[task.id]
         promoted = task.checklist_only and dest is None
+        categories = None
         if promoted:
-            moved.checklist_only = False
-            moved.category_id = tasks[source].category_id
-            moved.duration_seconds = PROMOTED_SECONDS
-            if not task.done:
-                moved.status = TaskStatus.PAUSED
-        if (move.restore_plain and dest is not None and not task.started_at
+            moved = changed[task.id] = as_timer(moved, timer_owner(tasks, tasks[source]))
+            categories = (task.category_id, moved.category_id)
+        if (move.promotion_categories and dest is not None and not task.started_at
                 and not task.elapsed_seconds and task.duration_seconds == PROMOTED_SECONDS
-                and task.category_id == tasks[dest].category_id):
+                and task.category_id == move.promotion_categories[1]):
+            moved.category_id = move.promotion_categories[0]
             moved.checklist_only = True
             moved.duration_seconds = 0
             if not task.done:
@@ -76,7 +90,7 @@ class TaskMoves:
         elif moved.checklist_only and self.engine.get_task(task.id):
             self.engine.remove_task(task.id)
         if not undo:
-            self.history.append(Move(task.id, source, old, promoted))
+            self.history.append(Move(task.id, source, old, categories))
             self.history = self.history[-100:]
         return groups.get(None, roots)
 
@@ -102,10 +116,7 @@ class TaskMoves:
             copy = replace(child, parent_id=item.parent_id, display_order=order)
             if not parent:
                 copy.pinned = child.done
-                if child.checklist_only:
-                    copy.checklist_only = False
-                    copy.duration_seconds = PROMOTED_SECONDS
-                    copy.status = TaskStatus.COMPLETED if child.done else TaskStatus.PAUSED
+                copy = as_timer(copy, item)
             changes.append((child, copy))
         db = self.repo.db
         with db.connection:

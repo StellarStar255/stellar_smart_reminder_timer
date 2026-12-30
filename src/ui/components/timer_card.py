@@ -340,8 +340,9 @@ class TimerCard(QFrame):
         # Set size policy
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setFixedWidth(200)
+        self.checklist.width_changed.connect(self.setFixedWidth)
         self.checklist.toggle.toggled.connect(
-            lambda opened: self.setFixedWidth(300 if opened else 200))
+            lambda opened: self.setFixedWidth(self.checklist.expanded_width if opened else 200))
 
     def _update_display(self):
         """Update the display based on current task state."""

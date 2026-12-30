@@ -11,6 +11,7 @@ from .task_drag import TaskHandle
 
 
 class SubtaskList(QWidget):
+    width_changed = pyqtSignal(int)
     toggle_timer = pyqtSignal(int)
     promote = pyqtSignal(int)
     reveal_input = pyqtSignal(QWidget)
@@ -27,6 +28,7 @@ class SubtaskList(QWidget):
         self.branches = {}
         self.counters = {}
         self.indent_step = 20 if compact else 16
+        self.expanded_width = 300
         self.lines = []
         self.actions = []
         self.controls = {}
@@ -150,6 +152,15 @@ class SubtaskList(QWidget):
         self.input.setText(self.drafts.get(parent.id, ""))
         self.input.setPlaceholderText("输入子任务" if parent is self.task else f"添加到「{parent.name}」")
         self.collapse_btn.setText("收起" if parent is self.scope else "返回")
+
+    def restore_context(self, previous):
+        # Rebuilds also happen on unrelated timer completions and moves.
+        # A destination that moved out of this tree must not receive new rows.
+        if previous.scope is not self.task and any(t is previous.scope for t in self.task.walk()):
+            self.focus_branch(previous.scope)
+        if previous.entry_parent is not self.scope and any(
+                t is previous.entry_parent for t in self.scope.walk()):
+            self._entry(previous.entry_parent)
 
     def focus_branch(self, item):
         self.scope = item
@@ -302,14 +313,30 @@ class SubtaskList(QWidget):
         self.counters.clear()
         self.actions.clear()
         self.lines.clear()
+        visible = []
         stack = [(node, 0) for node in reversed(self.scope.subtasks)]
         while stack:
             item, depth = stack.pop()
-            self._append_row(item, depth)
+            visible.append((item, depth))
             if item.id in self.expanded:
                 stack.extend((child, depth+1) for child in reversed(item.subtasks))
+        # Distribute the available space over all visible levels. A fixed
+        # per-row cap flattens adjacent levels and leaves no room for names.
+        deepest = max((depth for _, depth in visible), default=0)
+        self.indent_budget = 240 if self.compact else 180
+        self.indent_step = min(20 if self.compact else 16,
+                               max(1, self.indent_budget // max(1, deepest)))
+        if not self.compact:
+            self.expanded_width = 300 + max(0, self.indent(deepest) - 24)
+            if self.toggle.isChecked():
+                self.width_changed.emit(self.expanded_width)
+        for item, depth in visible:
+            self._append_row(item, depth)
         self._summary()
         self.update()
+
+    def indent(self, depth):
+        return min(self.indent_step * depth, self.indent_budget)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -353,9 +380,7 @@ class SubtaskList(QWidget):
 
     def _append_row(self, item, depth):
         row = QHBoxLayout()
-        step = self.indent_step
-        max_indent = 240 if self.compact else 60
-        row.setContentsMargins(min(step*depth, max_indent), 0, 0, 0)
+        row.setContentsMargins(self.indent(depth), 0, 0, 0)
         check = QPushButton()
         check.setObjectName("check")
         check.setCheckable(True)
@@ -399,6 +424,11 @@ class SubtaskList(QWidget):
         edit.setCursorPosition(0)
         row.addWidget(edit, 1)
         handle.editor = edit
+        if self.indent_step < 8:
+            level = QLabel(f"层 {depth+1}")
+            level.setObjectName("leafCount")
+            level.setToolTip("当前分支内的层级，可通过更多菜单聚焦子树")
+            row.addWidget(level)
         if item.subtasks:
             counter = QLabel()
             counter.setObjectName("leafCount")

@@ -10,7 +10,7 @@ from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QCursor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget, QMessageBox
 
-from src.core.task_moves import Move, TaskMoves, PROMOTED_SECONDS
+from src.core.task_moves import Move, TaskMoves, as_timer, timer_owner
 from src.models import TaskStatus
 from src.ui.components.task_drag import TASK_MIME
 
@@ -94,7 +94,10 @@ class TaskBoard(QObject):
     def edit_timer(self, item):
         from src.ui.components.timer_card import EditTimerDialog
         w = self.window
-        draft = replace(item, duration_seconds=item.duration_seconds or PROMOTED_SECONDS)
+        nodes = {t.id: t for root in self.roots() for t in root.walk()}
+        if item.id not in nodes:
+            return
+        draft = as_timer(item, timer_owner(nodes, item))
         dialog = EditTimerDialog(draft, list(w._categories.values()), w, dark_mode=w._dark_mode)
         if dialog.exec() and self.panel_for(item.id) and not item.done:
             edited = replace(item, **dialog.get_result(), checklist_only=False,

@@ -106,3 +106,21 @@ class TaskHierarchyTests(unittest.TestCase):
             self.moves.delete(roots, roots[0].subtasks[0], keep=False)
         self.assertEqual(roots, self.repo.get_active())
         self.assertEqual([n.id for n in roots[0].walk()], [1, 2, 3])
+
+    def test_promotion_through_plain_branch_and_reverse_category(self):
+        roots = self.repo.get_active()
+        first, second, third = roots
+        second.category_id = 2
+        self.repo.update(second)
+        first.subtasks = [first.new_item("索引"), first.new_item("封面")]
+        self.repo.save_items(first)
+        branch, leaf = first.subtasks
+        original = self.repo.get_active()
+        roots = self.moves.move(roots, Move(branch.id, second.id, 0))
+        roots = self.moves.move(roots, Move(leaf.id, branch.id, 0))
+        roots = self.moves.move(roots, Move(leaf.id, None, 1))
+        self.assertEqual(leaf.category_id, second.category_id)
+        for _ in range(3):
+            roots = self.moves.undo(roots)
+        self.assertEqual(roots, original)
+        self.assertEqual(self.repo.get_active(), original)

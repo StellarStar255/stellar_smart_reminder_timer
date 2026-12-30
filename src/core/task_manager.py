@@ -10,7 +10,7 @@ from src.models import Task, TaskStatus, Preset
 from src.data.database import Database
 from src.data.repositories import TaskRepository, CategoryRepository, PresetRepository
 from src.core.timer_engine import TimerEngine
-from src.core.task_moves import PROMOTED_SECONDS
+from src.core.task_moves import as_timer
 
 
 class TaskManager(QObject):
@@ -181,10 +181,7 @@ class TaskManager(QObject):
                 WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)""").fetchone()[0]
             for i, item in enumerate(timers):
                 copy = replace(item, parent_id=None, display_order=order+i, pinned=item.done)
-                if item.checklist_only:
-                    copy.checklist_only = False
-                    copy.duration_seconds = PROMOTED_SECONDS
-                    copy.status = TaskStatus.COMPLETED if item.done else TaskStatus.PAUSED
+                copy = as_timer(copy, parent)
                 self.task_repo.write(copy)
                 changes.append((item, copy))
         for item, copy in changes:
@@ -202,7 +199,7 @@ class TaskManager(QObject):
         snapshots = []
         with self.db.connection:
             self.task_repo.write(new)
-            self.task_repo.write(replace(task, parent_id=None))
+            self.task_repo.write(replace(task, parent_id=None, pinned=False))
             for child in task.subtasks:
                 self.task_repo.write(replace(child, parent_id=new.id))
             # Save a separate checklist snapshot on the historical interval.
@@ -221,6 +218,7 @@ class TaskManager(QObject):
         for child in new.subtasks:
             child.parent_id = new.id
         task.parent_id = None
+        task.pinned = False
         self.timer_engine.add_task(new)
         self.start_task(new.id)
         return new
