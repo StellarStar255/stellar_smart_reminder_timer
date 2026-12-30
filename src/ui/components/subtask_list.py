@@ -1,20 +1,27 @@
 """One level of checklist items owned by a timer."""
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 )
 
-from src.models.task import Subtask, Task
+from src.models.task import Task, TaskStatus
+from .task_drag import TaskHandle
 
 
 class SubtaskList(QWidget):
+    toggle_timer = pyqtSignal(int)
+    promote = pyqtSignal(int)
     changed = pyqtSignal(int)
     reveal_input = pyqtSignal(QWidget)
 
     def __init__(self, task: Task, compact: bool):
         super().__init__()
         self.task = task
+        self.compact = compact
+        self.handles = []
+        self.controls = {}
+        self.preview = False
         self.setObjectName("subtasks")
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
@@ -23,7 +30,7 @@ class SubtaskList(QWidget):
         policy = self.toggle.sizePolicy()
         policy.setRetainSizeWhenHidden(True)
         self.toggle.setSizePolicy(policy)
-        self.toggle.setToolTip("展开或收起子任务，共用主任务倒计时")
+        self.toggle.setToolTip("展开或收起子任务，带时间的子任务独立计时")
         self.toggle.toggled.connect(self._expand)
 
         layout = QVBoxLayout(self)
@@ -39,6 +46,7 @@ class SubtaskList(QWidget):
         self._reveal_timer = QTimer(self)
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._reveal_input)
+        self.input.installEventFilter(self)
         self.input.setPlaceholderText("输入子任务")
         self.input.setToolTip("回车添加，空白回车或 Esc 收起清单")
         self.input.returnPressed.connect(self._submit)
@@ -85,6 +93,8 @@ class SubtaskList(QWidget):
 
     def set_card_hovered(self, hovered: bool):
         self._hovered = hovered
+        for handle in self.handles:
+            handle.setText("⠿" if hovered else "")
         self._sync_toggle_visibility()
 
     def _sync_toggle_visibility(self):
@@ -100,7 +110,21 @@ class SubtaskList(QWidget):
         else:
             self.toggle.setText("▾ 子任务" if self.toggle.isChecked() else "＋ 子任务")
 
+        running = sum(i.status == TaskStatus.RUNNING for i in items)
+        if running:
+            self.toggle.setText(self.toggle.text() + f" · ▶ {running}")
+        elif items and all(i.done for i in items):
+            self.toggle.setText(self.toggle.text() + " ✓")
         self._sync_toggle_visibility()
+
+    def refresh_timer(self, item):
+        button = self.controls[item.id]
+        running = item.status == TaskStatus.RUNNING
+        button.setText("✓ 已完成" if item.done else
+                       ("Ⅱ " if running else "▶ ") + item.format_remaining())
+        button.setEnabled(not item.done)
+        button.setToolTip("已完成" if item.done else "暂停" if running else "继续")
+        self._summary()
 
     def _collapse(self):
         self.toggle.setChecked(False)
@@ -117,8 +141,13 @@ class SubtaskList(QWidget):
             self._reveal_timer.stop()
         self.setVisible(expanded)
         self._summary()
-        if expanded and not self.task.subtasks:
+        if expanded and not self.task.subtasks and not self.preview:
             self._focus_input()
+
+    def eventFilter(self, obj, event):
+        if obj is self.input and event.type() == QEvent.Type.Move and self.input.hasFocus():
+            self._reveal_timer.start(0)
+        return super().eventFilter(obj, event)
 
     def _reveal_input(self):
         self.reveal_input.emit(self.input)
@@ -146,7 +175,7 @@ class SubtaskList(QWidget):
         if not name:
             self._focus_input()
             return
-        item = Subtask(name)
+        item = self.task.new_item(name)
         self.task.subtasks.append(item)
         self._append_row(item)
         self.input.clear()
@@ -161,8 +190,17 @@ class SubtaskList(QWidget):
         check.setFixedSize(16, 16)
         check.setChecked(item.done)
         check.setToolTip("标记完成或撤销完成")
-        row.addWidget(check)
+        handle = TaskHandle(item)
+        self.handles.append(handle)
+        handle.setText("⠿" if self._hovered else "")
+        prefix = QHBoxLayout()
+        prefix.setSpacing(2)
+        prefix.addWidget(handle)
+        prefix.addWidget(check)
+        row.addLayout(prefix)
+        row.setSpacing(3)
         edit = QLineEdit(item.name)
+        edit.setMinimumWidth(30)
         edit.setProperty("item", True)
         edit.setToolTip(item.name)
         edit.setCursorPosition(0)
@@ -173,6 +211,20 @@ class SubtaskList(QWidget):
         remove.setToolTip("删除子任务")
         row.addWidget(remove)
         self.rows.addLayout(row)
+        if not item.checklist_only:
+            check.hide()
+            remove.setText("↗")
+            remove.setToolTip("移为独立任务")
+            remove.clicked.connect(lambda: self.promote.emit(item.id))
+            button = QPushButton()
+            button.setFixedHeight(22)
+            button.clicked.connect(lambda: self.toggle_timer.emit(item.id))
+            self.controls[item.id] = button
+            if self.compact:
+                row.insertWidget(row.count()-1, button)
+            else:
+                self.rows.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+            self.refresh_timer(item)
 
         def style_name():
             check.setText("✓" if item.done else "")
@@ -185,7 +237,7 @@ class SubtaskList(QWidget):
             edit.style().polish(edit)
 
         def toggle(checked):
-            item.done = checked
+            item.status = TaskStatus.COMPLETED if checked else TaskStatus.PENDING
             style_name()
             self._save()
 
@@ -205,10 +257,11 @@ class SubtaskList(QWidget):
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
             # Identical names and completion states are allowed.
-            index = self.rows.indexOf(row)
+            index = self.handles.index(handle)
+            self.handles.pop(index)
             self.task.subtasks.pop(index)
             self.rows.removeItem(row)
-            for widget in (check, edit, remove):
+            for widget in (handle, check, edit, remove):
                 widget.hide()
                 widget.deleteLater()
             row.deleteLater()
@@ -217,4 +270,5 @@ class SubtaskList(QWidget):
         style_name()
         check.toggled.connect(toggle)
         edit.editingFinished.connect(rename)
-        remove.clicked.connect(delete)
+        if item.checklist_only:
+            remove.clicked.connect(delete)

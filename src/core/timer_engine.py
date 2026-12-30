@@ -1,6 +1,8 @@
 """Multi-task timer engine."""
 
-from typing import Dict, Callable, Optional
+from typing import Dict, Optional
+from contextlib import contextmanager
+from time import monotonic
 from datetime import datetime
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -126,12 +128,46 @@ class TimerEngine(QObject):
         elif task.status in (TaskStatus.PAUSED, TaskStatus.PENDING):
             self.start(task_id)
 
+    @contextmanager
+    def track_native_drag(self):
+        """Use real deadlines while a native drag loop suspends Qt timers."""
+        deadlines = {}
+        for key, timer in self._timers.items():
+            if timer.isActive():
+                deadlines[key] = monotonic() + max(0, timer.remainingTime()) / 1000
+                timer.stop()
+
+        def advance():
+            now = monotonic()
+            for key, deadline in deadlines.items():
+                task = self.get_task(key)
+                if not task or task.status != TaskStatus.RUNNING:
+                    continue
+                # Leave the final tick to Qt. Opening a modal alarm during a
+                # system drag can destroy its source inside the native loop.
+                while deadline <= now and task.remaining_seconds > 1:
+                    self._on_tick(key)
+                    deadline += 1
+                deadlines[key] = deadline
+
+        try:
+            yield advance
+        finally:
+            advance()
+            for key, deadline in deadlines.items():
+                task = self.get_task(key)
+                if task and task.status == TaskStatus.RUNNING:
+                    self._timers[key].start(max(1, round((deadline - monotonic()) * 1000)))
+
     def _on_tick(self, task_id: int):
         """Handle timer tick."""
         task = self._tasks.get(task_id)
         if not task or task.status != TaskStatus.RUNNING:
             return
 
+        timer = self._timers.get(task_id)
+        if timer and timer.isActive() and timer.interval() != 1000:
+            timer.setInterval(1000)
         task.elapsed_seconds += 1
         self.tick.emit(task_id)
 

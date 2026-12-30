@@ -162,15 +162,18 @@ class TestSubtasks(unittest.TestCase):
             window._on_card_toggle(1)
             window.timer_engine._on_tick(1)
             dialog.return_value.exec.assert_called_once()
-        new = window._timer_cards[3]
+        # Checklist items now have their own database identities.
+        new_id, = set(window._timer_cards) - {2}
+        new = window._timer_cards[new_id]
         self.assertEqual(new.task.status, TaskStatus.RUNNING)
         self.assertEqual(new.toggle_btn.text(), "暂停")
-        self.assertEqual(new.task.subtasks, card.task.subtasks)
-        self.assertEqual(self.repo.get_by_id(3).subtasks, card.task.subtasks)
+        self.assertEqual([(i.name, i.done) for i in new.task.subtasks], [("选书", True), ("编目", False)])
+        self.assertTrue({i.id for i in new.task.subtasks}.isdisjoint(i.id for i in card.task.subtasks))
+        self.assertEqual(self.repo.get_by_id(new_id).subtasks, new.task.subtasks)
         new.checklist.findChildren(QPushButton, "check")[0].click()
         self.assertTrue(card.task.subtasks[0].done)
         self.assertTrue(self.repo.get_by_id(1).subtasks[0].done)
-        window._on_card_stop(3)
+        window._on_card_stop(new_id)
         self.assertEqual(self.db.execute("SELECT SUM(elapsed_seconds) FROM task_history").fetchone()[0], 18)
 
     def test_hover_add_only_for_empty_collapsed_checklist(self):
@@ -249,3 +252,216 @@ class TestSubtasks(unittest.TestCase):
             self.assertFalse(panel.isVisible())
             self.assertEqual([i.name for i in self.repo.get_by_id(card.task.id).subtasks], ["选花盆"])
             self.assertEqual(card.task.status, TaskStatus.PAUSED)
+
+    def test_move_timer_and_undo_preserves_elapsed_and_draft(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        w._on_card_toggle(2)
+        task = w.timer_engine.get_task(2)
+        timer = w.timer_engine._timers[2]
+        w._timer_cards[2].checklist.input.setText("待整理")
+        w.board.apply(Move(2, 1, 0))
+        self.assertIs(w._timer_cards[1].task.subtasks[0], task)
+        self.assertTrue(timer.isActive())
+        panel = w._timer_cards[1].checklist
+        panel.toggle.setChecked(False)
+        self.assertIn("▶", panel.toggle.text())
+        w.timer_engine._on_tick(2)
+        panel.controls[2].click()
+        self.assertFalse(timer.isActive())
+        w.board.toast.click()
+        self.assertEqual(w._timer_cards[2].checklist.input.text(), "待整理")
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+        self.assertEqual(task.elapsed_seconds, 18)
+        self.assertEqual(task.notes, "北窗")
+        self.assertIs(w.timer_engine._timers[2], timer)
+        self.assertEqual(task.status, TaskStatus.PAUSED)
+
+    def test_duplicate_rows_and_completed_promotion(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        panel = w._timer_cards[1].checklist
+        for _ in range(2):
+            panel.input.setText("读诗")
+            panel._add()
+        a, b = panel.task.subtasks
+        panel.findChildren(QPushButton, "check")[1].click()
+        w.board.apply(Move(b.id, 1, 0))
+        self.assertEqual(panel.task.subtasks, [b, a])
+        w.board.apply(Move(b.id, 2, 0))
+        w.board.apply(Move(b.id, None, 1))
+        self.assertEqual([r.id for r in self.repo.get_active()], [1, b.id, 2])
+        self.assertTrue(b.done)
+        self.assertTrue(b.pinned)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_history").fetchone()[0], 0)
+        for _ in range(3):
+            w.board.toast.click() if w.board.toast.isEnabled() else w.board.undo(button=True)
+        self.assertEqual(self.repo.get_active()[0].subtasks, [a, b])
+        self.assertTrue(b.checklist_only)
+        w.board.apply(Move(a.id, None, 2))
+        self.assertEqual((a.duration_seconds, a.status), (1200, TaskStatus.PAUSED))
+        w._on_card_toggle(a.id)
+        w.timer_engine._on_tick(a.id)
+        w.board.undo(button=True)
+        self.assertTrue(w.timer_engine._timers[a.id].isActive())
+        self.assertEqual(a.elapsed_seconds, 1)
+
+    def test_child_completion_and_parent_stop(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        w.board.apply(Move(2, 1, 0))
+        w._on_card_toggle(2)
+        w.timer_engine.get_task(2).duration_seconds = 18
+        service = w.notification_service
+        with patch.object(service, "_start_continuous_alarm"), \
+                patch.object(service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = True
+            w.timer_engine._on_tick(2)
+            dialog.return_value.exec.assert_called_once()
+        child, = w._timer_cards[1].task.subtasks
+        self.assertTrue(child.id != 2 and child.status == TaskStatus.RUNNING)
+        self.assertEqual(self.repo.get_by_id(2).status, TaskStatus.COMPLETED)
+        w._on_card_stop(1)
+        self.assertEqual(list(w._timer_cards), [child.id])
+        self.assertIsNone(child.parent_id)
+        self.assertTrue(w.timer_engine._timers[child.id].isActive())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_history WHERE task_id=2").fetchone()[0], 1)
+
+    def test_hidden_order_and_failure_rollback(self):
+        from src.core.task_moves import Move
+        self.repo.create(Task("翻页", 600, 1, status=TaskStatus.PAUSED))
+        w = self.window()
+        w.task_search_input.setText("翻页")
+        self.assertTrue(w._timer_cards[1].isHidden())
+        w.board.apply(Move(3, None, 0))
+        self.assertEqual([r.id for r in w.board.roots()], [3, 1, 2])
+        w.task_search_input.clear()
+        self.db.execute("""CREATE TRIGGER fail_move BEFORE UPDATE ON tasks
+            WHEN NEW.parent_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
+        w.board.apply(Move(3, 2, 0))
+        self.assertIn("保存失败", w.board.toast.text())
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+        self.assertEqual([r.id for r in w.board.roots()], [3, 1, 2])
+
+    def test_both_views_hover_cancel_and_drop(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        board = w.board
+        for container in (w.timer_container, w.list_container):
+            QTest.qWait(50)
+            board.container = container
+            board.source_id = 2
+            card = w._timer_cards[1]
+            board.locate(card.geometry().center())
+            self.assertIsNone(board.target)
+            board.deadline = 1
+            board.locate(card.geometry().center())
+            self.assertEqual(board.target, Move(2, 1, 0))
+            self.assertTrue(card.checklist.toggle.isChecked())
+            board.reset()
+            self.assertFalse(card.checklist.toggle.isChecked())
+            self.assertEqual(len(self.repo.get_active()), 2)
+            w._toggle_view_mode()
+
+    def test_restart_keeps_timer_state_and_parent_completion_releases_child(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        w.board.apply(Move(2, 1, 0))
+        w._on_card_toggle(2)
+        w.timer_engine._on_tick(2)
+        w.task_manager.save_timers()
+        w.timer_engine.stop_all()
+        w.hide()
+        restored = self.window()
+        self.assertEqual(list(restored._timer_cards), [1])
+        child = restored.timer_engine.get_task(2)
+        self.assertEqual((child.parent_id, child.elapsed_seconds, child.status),
+                         (1, 18, TaskStatus.RUNNING))
+        self.assertTrue(restored.timer_engine._timers[2].isActive())
+        parent = restored.timer_engine.get_task(1)
+        self.assertEqual(parent.status, TaskStatus.PAUSED)
+        parent.duration_seconds = 18
+        service = restored.notification_service
+        with patch.object(service, "_start_continuous_alarm"), \
+                patch.object(service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = False
+            restored._on_card_toggle(1)
+            restored.timer_engine._on_tick(1)
+        self.assertEqual(list(restored._timer_cards), [2])
+        self.assertIsNone(self.repo.get_by_id(2).parent_id)
+        self.assertTrue(restored.timer_engine._timers[2].isActive())
+
+    def test_progress_drag_does_not_toggle(self):
+        w = self.window()
+        progress = w._timer_cards[1].progress
+        center = progress.rect().center()
+        with patch("src.ui.components.timer_card.drag_task") as drag:
+            QTest.mousePress(progress, Qt.MouseButton.LeftButton, pos=center)
+            self.assertEqual(w.timer_engine.get_task(1).status, TaskStatus.PAUSED)
+            QTest.mouseMove(progress, progress.rect().bottomRight())
+            QTest.mouseRelease(progress, Qt.MouseButton.LeftButton, pos=center)
+            drag.assert_called_once()
+        self.assertEqual(w.timer_engine.get_task(1).status, TaskStatus.PAUSED)
+        QTest.mouseClick(progress, Qt.MouseButton.LeftButton, pos=center)
+        self.assertEqual(w.timer_engine.get_task(1).status, TaskStatus.RUNNING)
+
+    def test_delete_parent_preserves_timer_and_removes_plain_rows(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        panel = w._timer_cards[1].checklist
+        panel.input.setText("诗集")
+        panel._add()
+        key = panel.task.subtasks[0].id
+        w.board.apply(Move(2, 1, 0))
+        w.task_manager.delete_task(1)
+        self.assertIsNone(self.repo.get_by_id(key))
+        self.assertEqual(list(w._timer_cards), [2])
+        self.assertIsNone(self.repo.get_by_id(2).parent_id)
+
+    def test_keyboard_undo_and_editing_priority(self):
+        from src.core.task_moves import Move
+        w = self.window()
+        w.raise_()
+        w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(w, 2000))
+        w.board.apply(Move(2, 1, 0))
+        w.activateWindow()
+        QTest.qWait(150)
+        edit = w._timer_cards[1].checklist.input
+        edit.setFocus()
+        QTest.keyClicks(edit, "abc")
+        QTest.keyClick(edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(edit.text(), "")
+        self.assertEqual(list(w._timer_cards), [1])
+        edit.clearFocus()
+        QTest.keyClick(w, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(list(w._timer_cards), [1, 2])
+
+    def test_native_tracking_preserves_partial_tick_and_single_completion(self):
+        w = self.window()
+        engine = w.timer_engine
+        task = engine.get_task(1)
+        task.duration_seconds = 21
+        w._on_card_toggle(1)
+        timer = engine._timers[1]
+        with patch("src.core.timer_engine.monotonic", return_value=100) as now:
+            with engine.track_native_drag() as advance:
+                self.assertFalse(timer.isActive())
+                now.return_value += 2.4
+                advance()
+                self.assertEqual(task.elapsed_seconds, 19)
+            self.assertTrue(timer.isActive())
+            self.assertLess(timer.interval(), 850)
+            with engine.track_native_drag() as advance:
+                now.return_value += 6
+                advance()
+                self.assertEqual(task.elapsed_seconds, 20)
+            self.assertEqual(timer.interval(), 1)
+        with patch.object(w.notification_service, "notify_task_completed") as notify:
+            engine._on_tick(1)
+            engine._on_tick(1)
+            notify.assert_called_once()
+        self.assertEqual(task.elapsed_seconds, 21)
+        self.assertFalse(timer.isActive())

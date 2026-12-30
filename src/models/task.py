@@ -1,6 +1,6 @@
 """Task data model."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Optional
@@ -13,12 +13,6 @@ class TaskStatus(Enum):
     PAUSED = "paused"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
-
-
-@dataclass
-class Subtask:
-    name: str
-    done: bool = False
 
 
 @dataclass
@@ -37,7 +31,19 @@ class Task:
     completed_at: Optional[datetime] = None
     notes: str = ""
     display_order: int = 0
-    subtasks: list[Subtask] = field(default_factory=list)
+    parent_id: Optional[int] = None
+    checklist_only: bool = False
+    pinned: bool = False  # Completed items explicitly promoted to the board
+    subtasks: list["Task"] = field(default_factory=list)
+
+    @property
+    def done(self):
+        return self.is_completed
+
+    def new_item(self, name, done=False):
+        return Task(name, 0, self.category_id, parent_id=self.id, checklist_only=True,
+                    status=TaskStatus.COMPLETED if done else TaskStatus.PENDING,
+                    display_order=len(self.subtasks))
 
     @property
     def remaining_seconds(self) -> int:
@@ -108,7 +114,8 @@ class Task:
             'completed_at': self.completed_at.isoformat() if self.completed_at else None,
             'notes': self.notes,
             'display_order': self.display_order,
-            'subtasks': [asdict(item) for item in self.subtasks],
+            'parent_id': self.parent_id, 'checklist_only': self.checklist_only, 'pinned': self.pinned,
+            'subtasks': [item.to_dict() for item in self.subtasks],
         }
 
     @classmethod
@@ -126,5 +133,7 @@ class Task:
             completed_at=datetime.fromisoformat(data['completed_at']) if data.get('completed_at') else None,
             notes=data.get('notes', ''),
             display_order=data.get('display_order', 0),
-            subtasks=[Subtask(**item) for item in data.get('subtasks', [])],
+            parent_id=data.get('parent_id'), checklist_only=bool(data.get('checklist_only')),
+            pinned=bool(data.get('pinned')),
+            subtasks=[Task.from_dict(item) for item in data.get('subtasks', [])],
         )

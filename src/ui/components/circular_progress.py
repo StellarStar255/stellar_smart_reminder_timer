@@ -1,6 +1,6 @@
 """Circular progress indicator widget."""
 
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QApplication, QWidget
 from PyQt6.QtCore import Qt, QRectF, pyqtSignal
 from PyQt6.QtGui import QPainter, QPen, QColor, QFont, QFontMetrics, QBrush
 
@@ -10,9 +10,11 @@ class CircularProgress(QWidget):
 
     # Signal emitted when clicked
     clicked = pyqtSignal()
+    drag_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._press = None
 
         self._progress = 0.0  # 0.0 to 1.0
         self._time_text = "00:00"
@@ -175,7 +177,23 @@ class CircularProgress(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        """Handle mouse press."""
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
+            self._press = event.pos()
+            event.accept()
+            return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._press is not None and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.pos() - self._press).manhattanLength() >= QApplication.startDragDistance()):
+            self._press = None
+            self.drag_requested.emit()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            clicked = self._press is not None and self.rect().contains(event.pos())
+            self._press = None
+            if clicked:
+                self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)

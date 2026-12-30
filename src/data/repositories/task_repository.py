@@ -1,6 +1,5 @@
 """Task data repository."""
 
-import json
 from typing import List, Optional
 from datetime import datetime, date
 
@@ -15,47 +14,52 @@ class TaskRepository:
         self.db = db
 
     def create(self, task: Task) -> Task:
-        """Create a new task."""
-        # Auto-assign display_order to end
-        cursor = self.db.execute(
-            "SELECT COALESCE(MAX(display_order), -1) FROM tasks WHERE status IN (?, ?)",
-            (TaskStatus.RUNNING.value, TaskStatus.PAUSED.value)
-        )
-        task.display_order = cursor.fetchone()[0] + 1
-
-        cursor = self.db.execute(
-            """INSERT INTO tasks (name, duration_seconds, category_id, status,
-               elapsed_seconds, created_at, started_at, completed_at, notes, display_order, subtasks)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (task.name, task.duration_seconds, task.category_id, task.status.value,
-             task.elapsed_seconds, task.created_at.isoformat(),
-             task.started_at.isoformat() if task.started_at else None,
-             task.completed_at.isoformat() if task.completed_at else None,
-             task.notes, task.display_order, json.dumps(task.to_dict()["subtasks"]))
-        )
-        self.db.commit()
-        task.id = cursor.lastrowid
+        with self.db.connection:
+            task.display_order = self.db.execute(
+                """SELECT COALESCE(MAX(display_order), -1)+1 FROM tasks
+                   WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)"""
+            ).fetchone()[0]
+            self.write(task)
+            for child in task.subtasks:
+                child.parent_id = task.id
+                self.write(child)
         return task
 
-    def update(self, task: Task) -> Task:
-        """Update an existing task."""
-        self.db.execute(
-            """UPDATE tasks SET name=?, duration_seconds=?, category_id=?, status=?,
-               elapsed_seconds=?, started_at=?, completed_at=?, notes=?, display_order=?, subtasks=?
-               WHERE id=?""",
-            (task.name, task.duration_seconds, task.category_id, task.status.value,
-             task.elapsed_seconds,
-             task.started_at.isoformat() if task.started_at else None,
-             task.completed_at.isoformat() if task.completed_at else None,
-             task.notes, task.display_order, json.dumps(task.to_dict()["subtasks"]), task.id)
-        )
-        self.db.commit()
-        return task
+    def write(self, task: Task):
+        """Save one row inside the caller's transaction. Never rewrite descendants."""
+        values = task.to_dict()
+        del values["subtasks"], values["id"]
+        if task.id is None:
+            fields = ", ".join(values)
+            params = ", ".join(":" + key for key in values)
+            task.id = self.db.execute(
+                f"INSERT INTO tasks ({fields}) VALUES ({params})", values).lastrowid
+        else:
+            fields = ", ".join(f"{key}=:{key}" for key in values)
+            if not self.db.execute(f"UPDATE tasks SET {fields} WHERE id=:id",
+                                   dict(values, id=task.id)).rowcount:
+                raise ValueError("任务已不存在")
+
+    def update(self, task: Task):
+        with self.db.connection:
+            self.write(task)
+
+    def save_items(self, task):
+        with self.db.connection:
+            existing = {row[0] for row in self.db.execute(
+                "SELECT id FROM tasks WHERE parent_id=? AND checklist_only", (task.id,))}
+            for index, item in enumerate(task.subtasks):
+                item.display_order = index
+                self.write(item)
+                existing.discard(item.id)
+            for removed in existing:
+                self.db.execute("DELETE FROM tasks WHERE id=?", (removed,))
 
     def delete(self, task_id: int):
         """Delete a task."""
-        self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-        self.db.commit()
+        with self.db.connection:
+            self.db.execute("DELETE FROM tasks WHERE parent_id=? AND checklist_only", (task_id,))
+            self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
 
     def get_by_id(self, task_id: int) -> Optional[Task]:
         """Get task by ID."""
@@ -67,13 +71,13 @@ class TaskRepository:
 
     def get_all(self) -> List[Task]:
         """Get all tasks."""
-        cursor = self.db.execute("SELECT * FROM tasks ORDER BY created_at DESC")
+        cursor = self.db.execute("SELECT * FROM tasks WHERE parent_id IS NULL ORDER BY created_at DESC")
         return [self._row_to_task(row) for row in cursor.fetchall()]
 
     def get_active(self) -> List[Task]:
         """Get all active tasks (running or paused), ordered by display_order."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE status IN (?, ?) ORDER BY display_order ASC",
+            "SELECT * FROM tasks WHERE parent_id IS NULL AND (status IN (?, ?) OR pinned) ORDER BY display_order, id",
             (TaskStatus.RUNNING.value, TaskStatus.PAUSED.value)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -81,7 +85,7 @@ class TaskRepository:
     def get_by_category(self, category_id: int) -> List[Task]:
         """Get tasks by category."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE category_id=? ORDER BY created_at DESC",
+            "SELECT * FROM tasks WHERE parent_id IS NULL AND category_id=? ORDER BY created_at DESC",
             (category_id,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -89,7 +93,7 @@ class TaskRepository:
     def get_by_status(self, status: TaskStatus) -> List[Task]:
         """Get tasks by status."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE status=? ORDER BY created_at DESC",
+            "SELECT * FROM tasks WHERE parent_id IS NULL AND status=? ORDER BY created_at DESC",
             (status.value,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -181,5 +185,9 @@ class TaskRepository:
         """Convert database row to Task object."""
         data = dict(row)
         data["notes"] = data["notes"] or ""
-        data["subtasks"] = json.loads(data["subtasks"])
-        return Task.from_dict(data)
+        data["subtasks"] = []
+        task = Task.from_dict(data)
+        if task.parent_id is None:
+            task.subtasks = [self._row_to_task(child) for child in self.db.execute(
+                "SELECT * FROM tasks WHERE parent_id=? ORDER BY display_order, id", (task.id,))]
+        return task

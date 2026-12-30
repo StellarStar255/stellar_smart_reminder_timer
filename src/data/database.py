@@ -1,6 +1,9 @@
 """SQLite database management."""
 
 import sqlite3
+import json
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 import threading
@@ -172,7 +175,37 @@ class Database:
             self.connection.execute("ALTER TABLE tasks ADD COLUMN subtasks TEXT NOT NULL DEFAULT '[]'")
             self.connection.commit()
 
+        if not any(row["name"] == "parent_id" for row in self.execute("PRAGMA table_info(tasks)")):
+            self._normalize_checklists()
         self._backfill_stopped_task_history()
+
+    def _normalize_checklists(self):
+        """Convert the legacy JSON lists exactly once, including archived timers."""
+        if self.db_path != ":memory:" and self.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            path = Path(f"{self.db_path}.before-hierarchy-{stamp}.bak")
+            path.touch(mode=0o600, exist_ok=False)
+            with closing(sqlite3.connect(path)) as backup:
+                self.connection.backup(backup)
+        with self.connection:
+            self.execute("BEGIN IMMEDIATE")
+            self.execute("ALTER TABLE tasks ADD COLUMN parent_id INTEGER REFERENCES tasks(id)")
+            self.execute("ALTER TABLE tasks ADD COLUMN checklist_only INTEGER NOT NULL DEFAULT 0")
+            self.execute("ALTER TABLE tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            self.execute("CREATE INDEX task_children ON tasks(parent_id, display_order)")
+            rows = self.execute("SELECT * FROM tasks WHERE subtasks != '[]'").fetchall()
+            for row in rows:
+                items = json.loads(row["subtasks"])
+                if not isinstance(items, list):
+                    raise ValueError("子任务数据格式错误")
+                for index, item in enumerate(items):
+                    self.execute("""INSERT INTO tasks
+                        (parent_id, name, category_id, created_at, duration_seconds,
+                         status, display_order, checklist_only)
+                        VALUES (?, ?, ?, ?, 0, ?, ?, 1)""",
+                        (row["id"], item["name"], row["category_id"], row["created_at"],
+                         "completed" if item.get("done") else "pending", index))
+                self.execute("UPDATE tasks SET subtasks='[]' WHERE id=?", (row["id"],))
 
     def _backfill_stopped_task_history(self):
         """Backfill history for manually-stopped tasks.

@@ -1,7 +1,7 @@
 """Main application window."""
 
 import sys
-from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Dict, Optional
 from PyQt6.QtWidgets import (
@@ -17,6 +17,8 @@ from src.data.repositories import (
     CategoryRepository, PresetRepository, TaskRepository, ReminderRepository
 )
 from src.core.timer_engine import TimerEngine
+from src.core.task_moves import Move
+from src.ui.task_board import TaskBoard
 from src.core.task_manager import TaskManager
 from src.core.preset_manager import PresetManager
 from src.core.statistics_engine import StatisticsEngine
@@ -164,6 +166,7 @@ class MainWindow(QMainWindow):
         self._selected_category_id: Optional[int] = None
 
         self._setup_ui()
+        self.board = TaskBoard(self)
         self._setup_tray()
         self._setup_system_notifications()
         self._connect_signals()
@@ -526,17 +529,10 @@ class MainWindow(QMainWindow):
         # Timer cards area (always at the top, visible first)
         self.timer_container = QWidget()
         self.timer_container.setAcceptDrops(True)
-        self.timer_container.installEventFilter(self)
         self.timer_layout = QHBoxLayout(self.timer_container)
         self.timer_layout.setSpacing(16)
         self.timer_layout.setContentsMargins(0, 0, 0, 0)
         self.timer_layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
-
-        # Drop indicator for drag-reorder
-        self._card_drop_indicator = QWidget(self.timer_container)
-        self._card_drop_indicator.setFixedWidth(3)
-        self._card_drop_indicator.setStyleSheet("background-color: #007AFF; border-radius: 1px;")
-        self._card_drop_indicator.hide()
 
         # Placeholder when no timers
         self.empty_label = QLabel("点击上方预设或自定义按钮开始计时")
@@ -561,17 +557,11 @@ class MainWindow(QMainWindow):
         # shown instead of the horizontal card row in list mode.
         self.list_container = QWidget()
         self.list_container.setAcceptDrops(True)
-        self.list_container.installEventFilter(self)
         self.list_layout = QVBoxLayout(self.list_container)
         self.list_layout.setSpacing(8)
-        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setContentsMargins(0, 0, 0, 24)
         scroll_layout.addWidget(self.list_container)
 
-        # Drop indicator for list-mode drag-reorder (horizontal line)
-        self._list_drop_indicator = QWidget(self.list_container)
-        self._list_drop_indicator.setFixedHeight(3)
-        self._list_drop_indicator.setStyleSheet("background-color: #007AFF; border-radius: 1px;")
-        self._list_drop_indicator.hide()
 
         # Scheduled reminders (date + time), between the timers and the stats
         self.reminder_panel.set_collapsed(
@@ -780,6 +770,8 @@ class MainWindow(QMainWindow):
         self.task_manager.task_created.connect(self._on_task_created)
         self.task_manager.task_completed.connect(self._on_task_completed)
 
+        self.task_manager.task_deleted.connect(self._task_removed)
+
         # Timer engine
         self.timer_engine.tick.connect(self._on_timer_tick)
 
@@ -815,9 +807,8 @@ class MainWindow(QMainWindow):
         self._refresh_presets()
 
         # Load active tasks
-        self.task_manager.load_active_tasks()
-        for task in self.timer_engine.active_tasks:
-            self._create_timer_card(task)
+        for root in self.task_manager.load_active_tasks():
+            self._create_timer_card(root)
 
         # Update stats
         self._update_stats()
@@ -905,7 +896,7 @@ class MainWindow(QMainWindow):
         self._apply_view_mode()
         self._rebuild_timer_cards()
 
-    def _rebuild_timer_cards(self):
+    def _rebuild_timer_cards(self, tasks=None):
         """Recreate all timer cards in the current view mode, keeping order."""
         old_cards = []
         for layout in (self.timer_layout, self.list_layout):
@@ -914,19 +905,27 @@ class MainWindow(QMainWindow):
                 if isinstance(w, TimerCard):
                     old_cards.append(w)
 
-        expanded = {card.task.id for card in old_cards if card.checklist.toggle.isChecked()}
-        drafts = {card.task.id: card.checklist.input.text() for card in old_cards}
-        tasks = [card.task for card in old_cards]
+        expanded = self.board.expansion
+        expanded.difference_update(card.task.id for card in old_cards)
+        expanded.update(card.task.id for card in old_cards if card.checklist.toggle.isChecked())
+        drafts = self.board.drafts
+        drafts.update({card.task.id: card.checklist.input.text() for card in old_cards})
+        if tasks is None:
+            tasks = [card.task for card in old_cards]
         self._timer_cards.clear()
         for card in old_cards:
-            card.setParent(None)
+            card.hide()
+            card.parentWidget().layout().removeWidget(card)
             card.deleteLater()
 
         for task in tasks:
             self._create_timer_card(task)
-            self._timer_cards[task.id].checklist.input.setText(drafts[task.id])
-            if task.id in expanded:
-                self._timer_cards[task.id].checklist.toggle.setChecked(True)
+            self._timer_cards[task.id].checklist.input.setText(drafts.get(task.id, ""))
+            if task.id in expanded and not task.done:
+                panel = self._timer_cards[task.id].checklist
+                panel.preview = True
+                panel.toggle.setChecked(True)
+                panel.preview = False
 
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
@@ -945,8 +944,12 @@ class MainWindow(QMainWindow):
             if self._selected_category_id is not None:
                 matches = (
                     task is not None
-                    and task.category_id == self._selected_category_id
+                    and (task.category_id == self._selected_category_id or any(
+                        not item.checklist_only and item.category_id == self._selected_category_id
+                        for item in task.subtasks))
                 )
+            if matches and self._selected_category_id is not None and task.category_id != self._selected_category_id:
+                card.checklist.toggle.setChecked(True)
             if matches and keywords:
                 task = task or card.task
                 name = task.name.lower()
@@ -979,6 +982,9 @@ class MainWindow(QMainWindow):
         card.edit_requested.connect(self._on_card_edit)
         card.notebook_requested.connect(self._on_notebook_requested)
         card.checklist.reveal_input.connect(self._reveal_checklist_input)
+        card.checklist.toggle_timer.connect(self._on_card_toggle)
+        card.checklist.promote.connect(lambda key: self.board.apply(
+            Move(key, None, self.board.roots().index(task)+1)))
         card.checklist.changed.connect(self._on_checklist_changed)
         card.name_edited.connect(self._on_card_name_edited)
         card.set_dark_mode(self._dark_mode)
@@ -997,6 +1003,7 @@ class MainWindow(QMainWindow):
     def _remove_timer_card(self, task_id: int):
         """Remove a timer card."""
         if task_id in self._timer_cards:
+            self.board.forget(task_id)
             card = self._timer_cards.pop(task_id)
             self._active_cards_layout().removeWidget(card)
             card.deleteLater()
@@ -1383,7 +1390,7 @@ class MainWindow(QMainWindow):
     def _on_checklist_changed(self, task_id: int):
         task = self.timer_engine.get_task(task_id)
         if task:
-            self.task_repo.update(task)
+            self.task_repo.save_items(task)
             if self.task_search_input.text().strip():
                 self._apply_task_filters()
 
@@ -1435,21 +1442,25 @@ class MainWindow(QMainWindow):
 
     def _on_task_completed(self, task: Task):
         """Handle task completion."""
+        self.board.reset()
+        if task.parent_id is None:
+            self._release_children(task)
         self.notification_service.notify_task_completed(task, self)
         self._update_stats()
 
     def _on_timer_tick(self, task_id: int):
         """Handle timer tick."""
         task = self.timer_engine.get_task(task_id)
-        if task and task_id in self._timer_cards:
+        if task and task.parent_id in self._timer_cards:
+            self._timer_cards[task.parent_id].checklist.refresh_timer(task)
+        elif task and task_id in self._timer_cards:
             self._timer_cards[task_id].update_task(task)
 
     def _on_card_toggle(self, task_id: int):
         """Handle card toggle button."""
         self.task_manager.toggle_task(task_id)
+        self._on_timer_tick(task_id)
         task = self.timer_engine.get_task(task_id)
-        if task and task_id in self._timer_cards:
-            self._timer_cards[task_id].update_task(task)
         # Resuming a paused timer should bump its preset's recency so
         # "最近使用"/智能排序 surface the just-activated timer, and move the
         # card itself to the front of the row.
@@ -1471,9 +1482,25 @@ class MainWindow(QMainWindow):
         if self.preset_manager.get_sort_mode() != "manual":
             self._refresh_presets_filtered()
 
+    def _task_removed(self, task_id):
+        self._remove_timer_card(task_id)
+        for task in self.timer_engine.active_tasks:
+            if task.parent_id is None and task.id not in self._timer_cards:
+                self._create_timer_card(task)
+
+    def _release_children(self, task):
+        for child in self.task_manager.release_timers(task):
+            self._create_timer_card(child)
+
     def _on_card_stop(self, task_id: int):
         """Handle card stop button."""
-        self.task_manager.stop_task(task_id)
+        task = self.timer_engine.get_task(task_id)
+        self._release_children(task)
+        if task.pinned:
+            task.pinned = False
+            self.task_repo.update(task)
+        else:
+            self.task_manager.stop_task(task_id)
         self._remove_timer_card(task_id)
         self._update_stats()
 
@@ -1634,14 +1661,32 @@ class MainWindow(QMainWindow):
             # Create new task with same settings
             new_task = self.task_manager.create_task(
                 name=task.name,
+                notes=task.notes,
                 duration_seconds=task.duration_seconds,
                 category_id=task.category_id,
             )
             # Carry progress into the next interval without changing history.
-            new_task.subtasks = deepcopy(task.subtasks)
+            if task.parent_id is not None:
+                parent = self.timer_engine.get_task(task.parent_id)
+                new_task.parent_id = parent.id
+                new_task.display_order = task.display_order
+                with self.db.connection:
+                    self.task_repo.write(replace(task, parent_id=None))
+                    self.task_repo.write(new_task)
+                parent.subtasks[parent.subtasks.index(task)] = new_task
+                task.parent_id = None
+                self.task_manager.start_task(new_task.id)
+                self._rebuild_timer_cards()
+                return
+            new_task.subtasks = [replace(item, id=None, parent_id=new_task.id)
+                                 for item in task.subtasks]
+            self.task_repo.save_items(new_task)
             self._remove_timer_card(task.id)
             self._start_new_timer(new_task)
         else:
+            if task.parent_id is not None:
+                self._rebuild_timer_cards()
+                return
             # Remove completed card
             self._remove_timer_card(task.id)
 
@@ -1993,157 +2038,6 @@ class MainWindow(QMainWindow):
 
         for card in self._timer_cards.values():
             card.set_dark_mode(self._dark_mode)
-
-    # --- Timer card drag-reorder ---
-
-    def eventFilter(self, obj, event):
-        """Handle drag/drop events on the timer card containers."""
-        if obj is not self.timer_container and obj is not self.list_container:
-            return super().eventFilter(obj, event)
-
-        etype = event.type()
-
-        if etype == QEvent.Type.DragEnter:
-            if event.mimeData().hasFormat("application/x-timer-card-id"):
-                event.acceptProposedAction()
-                return True
-
-        elif etype == QEvent.Type.DragMove:
-            if event.mimeData().hasFormat("application/x-timer-card-id"):
-                event.acceptProposedAction()
-                drop_idx = self._calc_card_drop_index(event.position())
-                self._show_card_drop_indicator(drop_idx)
-                return True
-
-        elif etype == QEvent.Type.Drop:
-            self._card_drop_indicator.hide()
-            self._list_drop_indicator.hide()
-            if event.mimeData().hasFormat("application/x-timer-card-id"):
-                event.acceptProposedAction()
-                task_id = int(event.mimeData().data("application/x-timer-card-id").data().decode())
-                drop_idx = self._calc_card_drop_index(event.position())
-                self._handle_card_drop(task_id, drop_idx)
-                return True
-
-        elif etype == QEvent.Type.DragLeave:
-            self._card_drop_indicator.hide()
-            self._list_drop_indicator.hide()
-            return True
-
-        return super().eventFilter(obj, event)
-
-    def _calc_card_drop_index(self, pos) -> int:
-        """Calculate card insertion index from the drag position.
-
-        Card mode compares x against card centers; list mode compares y
-        against row centers.
-        """
-        layout = self._active_cards_layout()
-        vertical = self._view_mode == "list"
-        coord = pos.y() if vertical else pos.x()
-        count = layout.count()
-        for i in range(count):
-            w = layout.itemAt(i).widget()
-            if w is None or not isinstance(w, TimerCard):
-                continue
-            center = (w.y() + w.height() / 2) if vertical else (w.x() + w.width() / 2)
-            if coord < center:
-                return i
-        # Count only TimerCard widgets for the "after last" index
-        last_card_idx = 0
-        for i in range(count):
-            item = layout.itemAt(i)
-            if item.widget() and isinstance(item.widget(), TimerCard):
-                last_card_idx = i + 1
-        return last_card_idx
-
-    def _show_card_drop_indicator(self, drop_idx: int):
-        """Show drop indicator at the given position."""
-        if self._view_mode == "list":
-            self._show_list_drop_indicator(drop_idx)
-            return
-        count = self.timer_layout.count()
-        # Find the widget at drop_idx or the last card
-        if drop_idx < count:
-            item = self.timer_layout.itemAt(drop_idx)
-            if item and item.widget():
-                x = item.widget().x() - 4
-            else:
-                x = 0
-        else:
-            # After last card
-            for i in range(count - 1, -1, -1):
-                item = self.timer_layout.itemAt(i)
-                w = item.widget()
-                if w and isinstance(w, TimerCard):
-                    x = w.x() + w.width() + 4
-                    break
-            else:
-                x = 0
-
-        self._card_drop_indicator.setFixedHeight(self.timer_container.height())
-        self._card_drop_indicator.move(int(x), 0)
-        self._card_drop_indicator.show()
-        self._card_drop_indicator.raise_()
-
-    def _show_list_drop_indicator(self, drop_idx: int):
-        """Horizontal drop line between list rows."""
-        layout = self.list_layout
-        count = layout.count()
-        y = 0
-        if drop_idx < count:
-            item = layout.itemAt(drop_idx)
-            if item and item.widget():
-                y = item.widget().y() - 5
-        else:
-            for i in range(count - 1, -1, -1):
-                w = layout.itemAt(i).widget()
-                if isinstance(w, TimerCard):
-                    y = w.y() + w.height() + 2
-                    break
-
-        self._list_drop_indicator.setFixedWidth(self.list_container.width())
-        self._list_drop_indicator.move(0, max(0, int(y)))
-        self._list_drop_indicator.show()
-        self._list_drop_indicator.raise_()
-
-    def _handle_card_drop(self, task_id: int, drop_idx: int):
-        """Move the timer card to the new position and persist order."""
-        if task_id not in self._timer_cards:
-            return
-
-        layout = self._active_cards_layout()
-
-        # Find source index
-        src_idx = None
-        for i in range(layout.count()):
-            item = layout.itemAt(i)
-            w = item.widget()
-            if isinstance(w, TimerCard) and w.task.id == task_id:
-                src_idx = i
-                break
-
-        if src_idx is None or src_idx == drop_idx:
-            return
-
-        # Remove from layout and re-insert
-        item = layout.takeAt(src_idx)
-
-        # Adjust index after removal
-        if src_idx < drop_idx:
-            drop_idx -= 1
-
-        layout.insertItem(drop_idx, item)
-
-        # Persist new order to database
-        order_mapping = []
-        for i in range(layout.count()):
-            item = layout.itemAt(i)
-            w = item.widget()
-            if isinstance(w, TimerCard):
-                w.task.display_order = i
-                order_mapping.append((i, w.task.id))
-        self.task_repo.update_display_orders(order_mapping)
 
     def _move_card_to_front(self, task_id: int):
         """Move a timer card to the front of the row and persist the order.

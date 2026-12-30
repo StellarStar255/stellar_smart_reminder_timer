@@ -1,6 +1,7 @@
 """Task lifecycle management."""
 
-from typing import List, Optional, Callable
+from typing import List, Optional
+from dataclasses import replace
 from datetime import datetime
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -108,8 +109,13 @@ class TaskManager(QObject):
 
     def delete_task(self, task_id: int):
         """Delete a task."""
-        self.timer_engine.remove_task(task_id)
+        task = self.timer_engine.get_task(task_id)
+        if task and task.parent_id is not None:
+            raise ValueError("请先将计时子任务移为独立任务")
+        if task:
+            self.release_timers(task)
         self.task_repo.delete(task_id)
+        self.timer_engine.remove_task(task_id)
         self.task_deleted.emit(task_id)
 
     def get_task(self, task_id: int) -> Optional[Task]:
@@ -133,17 +139,47 @@ class TaskManager(QObject):
         return self.task_repo.get_today_completed()
 
     def load_active_tasks(self):
-        """Load active tasks from database into timer engine.
-
-        All tasks are loaded as paused on restart, since timers were not
-        running while the app was closed.
-        """
+        """Resume previously running timers without counting time outside the app."""
+        # A shutdown between recording a completion and closing its card must
+        # not strand a running child behind an archived parent.
+        with self.db.connection:
+            self.db.execute("""UPDATE tasks SET parent_id=NULL
+                WHERE status IN ('running','paused') AND parent_id IN
+                (SELECT id FROM tasks WHERE status IN ('completed','cancelled') AND NOT pinned)""")
         active_tasks = self.task_repo.get_active()
-        for task in active_tasks:
-            if task.status == TaskStatus.RUNNING:
-                task.status = TaskStatus.PAUSED
-                self.task_repo.update(task)
-            self.timer_engine.add_task(task)
+        for root in active_tasks:
+            for task in [root, *root.subtasks]:
+                if task.checklist_only:
+                    continue
+                self.timer_engine.add_task(task)
+                if task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.PAUSED
+                    self.timer_engine.start(task.id)
+
+        return active_tasks
+
+    def save_timers(self):
+        with self.db.connection:
+            for task in self.timer_engine.active_tasks:
+                self.task_repo.write(task)
+
+    def release_timers(self, parent):
+        """Keep independent timers accessible after their parent leaves the board."""
+        timers = [t for t in parent.subtasks if not t.checklist_only]
+        if not timers:
+            return []
+        with self.db.connection:
+            order = self.db.execute("""SELECT COALESCE(MAX(display_order),-1)+1 FROM tasks
+                WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)""").fetchone()[0]
+            for i, item in enumerate(timers):
+                self.task_repo.write(replace(item, parent_id=None, display_order=order+i,
+                                             pinned=item.done))
+        for i, item in enumerate(timers):
+            item.parent_id = None
+            item.display_order = order+i
+            item.pinned = item.done
+        parent.subtasks = [t for t in parent.subtasks if t.checklist_only]
+        return timers
 
     def _on_timer_completed(self, task_id: int):
         """Handle timer completion."""

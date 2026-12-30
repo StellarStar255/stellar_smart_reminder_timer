@@ -4,10 +4,11 @@ from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QMenu,
     QDialog, QLineEdit, QSpinBox, QComboBox, QDialogButtonBox, QApplication
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QMimeData, QPointF
-from PyQt6.QtGui import QDrag, QFont, QPainter, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QPointF
+from PyQt6.QtGui import QFont, QPainter, QColor
 from typing import List
 
+from .task_drag import drag_task
 from src.models import Task, TaskStatus, Category
 from src.ui.components.subtask_list import SubtaskList
 from src.ui.components.circular_progress import CircularProgress
@@ -112,6 +113,7 @@ class TimerCard(QFrame):
 
         self.checklist = SubtaskList(task, view_mode == "list")
         self._setup_ui()
+        self.progress.drag_requested.connect(lambda: drag_task(self, self.task))
         self.layout().addWidget(self.checklist)
         self._update_display()
 
@@ -369,7 +371,9 @@ class TimerCard(QFrame):
             self.toggle_btn.setText("完成")
             self.toggle_btn.setEnabled(False)
             status = "已完成"
-            self.stop_btn.setEnabled(False)
+            self.stop_btn.setText("收起")
+            self.stop_btn.setEnabled(True)
+            self.checklist.toggle.hide()
         else:
             self.toggle_btn.setText("开始")
             status = ""
@@ -401,7 +405,7 @@ class TimerCard(QFrame):
 
     def enterEvent(self, event):
         super().enterEvent(event)
-        self.checklist.set_card_hovered(True)
+        self.checklist.set_card_hovered(not self.task.done)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
@@ -419,21 +423,11 @@ class TimerCard(QFrame):
             return
         if not hasattr(self, '_drag_start_pos') or self._drag_start_pos is None:
             return
-        if (event.pos() - self._drag_start_pos).manhattanLength() < 20:
+        if (event.pos() - self._drag_start_pos).manhattanLength() < QApplication.startDragDistance():
             return
 
-        drag = QDrag(self)
-        mime = QMimeData()
-        mime.setData("application/x-timer-card-id", str(self.task.id).encode())
-        drag.setMimeData(mime)
-
-        # Grab a semi-transparent snapshot as drag pixmap
-        pixmap = self.grab()
-        drag.setPixmap(pixmap)
-        drag.setHotSpot(event.pos())
-
         self._drag_start_pos = None
-        drag.exec(Qt.DropAction.MoveAction)
+        drag_task(self, self.task)
 
     def mouseReleaseEvent(self, event):
         """Reset drag start position."""
@@ -503,6 +497,7 @@ class TimerCard(QFrame):
         """Show right-click context menu for the timer card."""
         menu = QMenu(self)
         add_action = menu.addAction("添加子任务")
+        add_action.setEnabled(not self.task.done)
         edit_action = menu.addAction("编辑此计时器")
         copy_name_action = menu.addAction("复制当前名称")
         menu.addSeparator()
