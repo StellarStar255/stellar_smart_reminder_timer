@@ -632,3 +632,28 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(restored.timer_engine.running_count, 2)
         self.assertEqual(restored.timer_engine.get_task(2).parent_id, branch.id)
         self.assertEqual(restored.timer_engine.get_task(branch.id).duration_seconds, 900)
+
+    def test_tree_columns_do_not_depend_on_branch_or_counter_width(self):
+        w, panel, branch, leaf = self.tree()
+        w.resize(1100, 950)
+        for mode in ("list", "card"):
+            if w._view_mode != mode:
+                w._toggle_view_mode()
+            panel = w._timer_cards[1].checklist
+
+            def positions():
+                QTest.qWait(45)
+                return {handle.item.id: handle.editor.x() for handle in panel.handles}
+
+            before = positions()
+            self.assertEqual(before[branch.id], before[leaf.id])
+            for child in branch.subtasks:
+                self.assertEqual(before[child.id] - before[branch.id], panel.indent_step)
+            panel.set_card_hovered(True)
+            panel.counters[branch.id].setText("12/100 ▶")
+            self.assertEqual(positions(), before)
+            panel.set_card_hovered(False)
+            panel.branches[branch.id].click()
+            self.assertEqual(positions(), {key: before[key] for key in (branch.id, leaf.id)})
+            panel.branches[branch.id].click()
+            self.assertEqual(positions(), before)

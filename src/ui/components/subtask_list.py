@@ -3,7 +3,7 @@
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
 )
 
 from src.models.task import Task, TaskStatus
@@ -25,6 +25,8 @@ class SubtaskList(QWidget):
         self.scope = self.entry_parent = task
         self.handles = []
         self.branches = {}
+        self.counters = {}
+        self.indent_step = 20 if compact else 16
         self.lines = []
         self.actions = []
         self.controls = {}
@@ -94,6 +96,8 @@ class SubtaskList(QWidget):
         self.toggle.setStyleSheet(button)
         self.setStyleSheet(button + f"""
             QWidget#subtasks {{ background: transparent; }}
+            QLabel#leafCount {{ color: {muted}; background: transparent; font-size: 12px; }}
+            QPushButton#branch {{ padding: 0; font-size: 15px; }}
             QPushButton#check {{ padding: 0; border-radius: 4px;
                 border: 1px solid {muted}; }}
             QPushButton#check:checked {{ color: white; background: #007aff; border-color: #007aff; }}
@@ -109,6 +113,7 @@ class SubtaskList(QWidget):
 
     def set_card_hovered(self, hovered: bool):
         self._hovered = hovered
+        self.update()
         for action in self.actions:
             action.setVisible(hovered)
         for handle in self.handles:
@@ -189,7 +194,8 @@ class SubtaskList(QWidget):
                 continue
             d, n, r = counts[key]
             arrow = "▾" if key in self.expanded else "▸"
-            button.setText(f"{arrow} {d}/{n}" + (" ▶" if r else ""))
+            button.setText(arrow)
+            self.counters[key].setText(f"{d}/{n}" + (" ▶" if r else ""))
         self._sync_toggle_visibility()
 
     def refresh_timer(self, item, summary=True):
@@ -230,7 +236,10 @@ class SubtaskList(QWidget):
             self._focus_input()
 
     def eventFilter(self, obj, event):
-        if obj is self.input and event.type() == QEvent.Type.Move and self.input.hasFocus():
+        # Cocoa may finish the layout before the window becomes active.
+        # Its designated editor still needs to follow the newly inserted row.
+        if (obj is self.input and event.type() == QEvent.Type.Move
+                and self.window().focusWidget() is self.input):
             self._reveal_timer.start(0)
         return super().eventFilter(obj, event)
 
@@ -290,6 +299,7 @@ class SubtaskList(QWidget):
         self.handles.clear()
         self.controls.clear()
         self.branches.clear()
+        self.counters.clear()
         self.actions.clear()
         self.lines.clear()
         stack = [(node, 0) for node in reversed(self.scope.subtasks)]
@@ -305,11 +315,21 @@ class SubtaskList(QWidget):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setPen(QColor(135, 140, 150, 100))
+        # Draw one trunk per parent, from its disclosure arrow to the last child.
+        ends = {}
         for parent, handle in self.lines:
-            x = parent.geometry().center().x()
+            arrow = self.branches[parent.item.id]
+            x = arrow.geometry().center().x()
             y = handle.geometry().center().y()
-            painter.drawLine(x, parent.geometry().bottom(), x, y)
-            painter.drawLine(x, y, handle.x(), y)
+            child_arrow = self.branches.get(handle.item.id)
+            end = child_arrow.x() if child_arrow else (
+                handle.x() if self._hovered else handle.geometry().right())
+            if end > x:
+                painter.drawLine(x, y, end - 2, y)
+                ends[arrow] = y
+        for arrow, bottom in ends.items():
+            x = arrow.geometry().center().x()
+            painter.drawLine(x, arrow.geometry().bottom(), x, bottom)
 
     def _menu(self, item, widget, pos):
         menu = QMenu(self)
@@ -333,7 +353,7 @@ class SubtaskList(QWidget):
 
     def _append_row(self, item, depth):
         row = QHBoxLayout()
-        step = 16 if self.compact else 12
+        step = self.indent_step
         max_indent = 240 if self.compact else 60
         row.setContentsMargins(min(step*depth, max_indent), 0, 0, 0)
         check = QPushButton()
@@ -356,13 +376,18 @@ class SubtaskList(QWidget):
         self.handles.append(handle)
         prefix = QHBoxLayout()
         prefix.setSpacing(2)
-        prefix.addWidget(handle)
+        # Every row reserves the same disclosure slot, including leaves.
         if item.subtasks:
             branch = QPushButton()
+            branch.setObjectName("branch")
+            branch.setFixedSize(16, 20)
             branch.setToolTip("展开或收起 · 已完成的末级任务 / 总数")
             branch.clicked.connect(lambda: self.branch(item))
             self.branches[item.id] = branch
             prefix.addWidget(branch)
+        else:
+            prefix.addSpacing(18)
+        prefix.addWidget(handle)
         prefix.addWidget(check)
         row.addLayout(prefix)
         row.setSpacing(3)
@@ -374,6 +399,12 @@ class SubtaskList(QWidget):
         edit.setCursorPosition(0)
         row.addWidget(edit, 1)
         handle.editor = edit
+        if item.subtasks:
+            counter = QLabel()
+            counter.setObjectName("leafCount")
+            counter.setToolTip("已完成的末级任务 / 总数")
+            self.counters[item.id] = counter
+            row.addWidget(counter)
         for widget in (handle, edit):
             widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             widget.customContextMenuRequested.connect(lambda pos, w=widget: self._menu(item, w, pos))

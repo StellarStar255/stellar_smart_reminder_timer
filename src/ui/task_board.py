@@ -458,16 +458,17 @@ class TaskBoard(QObject):
         after = delta > 0
         index = pos + int(after)
         x = handle.x()
-        step = 16 if panel.compact else 12
+        step = panel.indent_step
+        threshold = 16 if panel.compact else 12
         dx = local.x() - handle.geometry().center().x()
         label = "松开调整顺序"
-        if dx <= -step:
+        if dx <= -threshold:
             index = (self.roots() if parent.parent_id is None else
                      nodes[parent.parent_id].subtasks).index(parent)+1
             parent = nodes.get(parent.parent_id)
             x = max(0, x-step)
             label = "松开提升一级" if parent else "松开成为独立任务"
-        elif dx >= step and (item.id == self.source_id or local.x() <= handle.x()+step*3):
+        elif dx >= threshold and (item.id == self.source_id or local.x() <= handle.x()+step*3):
             previous = next((t for t in reversed(siblings[:index]) if t.id != self.source_id), None)
             if previous:
                 parent = previous
