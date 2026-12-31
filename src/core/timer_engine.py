@@ -96,10 +96,12 @@ class TimerEngine(QObject):
         if not task or task.status != TaskStatus.PAUSED:
             return
 
-        task.status = TaskStatus.RUNNING
-        if task_id in self._timers:
+        if task_id not in self._timers:
+            # A paused task loaded from disk has no live QTimer yet.
+            self.start(task_id)
+        else:
+            task.status = TaskStatus.RUNNING
             self._timers[task_id].start()
-
         self.task_resumed.emit(task_id)
 
     def stop(self, task_id: int):

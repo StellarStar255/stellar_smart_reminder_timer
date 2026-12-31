@@ -40,6 +40,7 @@ class TaskBoard(QObject):
             widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             widget.hide()
         self.tip.setStyleSheet("background:#1261bc;color:white;border-radius:6px;padding:5px;")
+        self.undo_callback = None
         self.toast = QPushButton(window)
         self.toast.setStyleSheet("background:#254b78;color:white;border-radius:8px;padding:10px 18px;")
         self.toast.clicked.connect(lambda: self.undo(button=True))
@@ -200,15 +201,17 @@ class TaskBoard(QObject):
     def roots(self):
         return [card.task for card in self.cards()]
 
-    def forget(self, task_id):
-        self.drafts.pop(task_id, None)
-        self.expansion.discard(task_id)
+    def forget(self, task_id, keep_state=False):
+        if not keep_state:
+            self.drafts.pop(task_id, None)
+            self.expansion.discard(task_id)
         self.moves.history = [move for move in self.moves.history
                               if task_id not in (move.task_id, move.parent_id)]
         self.toast.hide()
         self.save_later()
 
-    def message(self, text, undo=False):
+    def message(self, text, undo=False, callback=None):
+        self.undo_callback = callback
         self.toast.setText(text + ("    撤销" if undo else ""))
         self.toast.setEnabled(undo)
         self.toast.adjustSize()
@@ -221,6 +224,9 @@ class TaskBoard(QObject):
     def undo(self, button=False):
         if not button and isinstance(QApplication.focusWidget(), QLineEdit):
             QApplication.focusWidget().undo()
+            return
+        if self.undo_callback and not self.toast.isHidden():
+            self.undo_callback()
             return
         if self.moves.history:
             self.apply(self.moves.history[-1], undo=True)

@@ -1,6 +1,7 @@
 """Main application window."""
 
 import sys
+import sqlite3
 from datetime import date, datetime
 from typing import Dict, Optional
 from PyQt6.QtWidgets import (
@@ -18,6 +19,7 @@ from src.data.repositories import (
 from src.core.timer_engine import TimerEngine
 from src.core.task_moves import Move
 from src.ui.task_board import TaskBoard
+from src.ui.components.task_archive import TaskArchive
 from src.core.task_manager import TaskManager
 from src.core.preset_manager import PresetManager
 from src.core.statistics_engine import StatisticsEngine
@@ -485,7 +487,7 @@ class MainWindow(QMainWindow):
         self.task_search_input.setToolTip("用空格分隔关键词，可同时搜索主任务和子任务")
         self.task_search_input.setClearButtonEnabled(True)
         self.task_search_input.setFixedHeight(34)
-        self.task_search_input.setFixedWidth(300)
+        self.task_search_input.setMaximumWidth(300)
         self.task_search_input.setStyleSheet("""
             QLineEdit {
                 border: 1px solid #d2d2d7;
@@ -500,7 +502,21 @@ class MainWindow(QMainWindow):
                 background-color: #ffffff;
             }
         """)
+        self.task_search_input.setMinimumWidth(110)
+        self.task_search_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         task_search_row.addWidget(self.task_search_input)
+        self.archive = TaskArchive(self.task_repo)
+        self.archive.action.connect(self._archive_action)
+        self.task_tabs = {}
+        for status, label in [(None, "当前任务"), (TaskStatus.CANCELLED, "已停止"),
+                              (TaskStatus.COMPLETED, "已完成")]:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setChecked(status is None)
+            button.setFixedHeight(32)
+            button.clicked.connect(lambda _, key=status: self._select_tasks(key))
+            self.task_tabs[status] = button
+            task_search_row.addWidget(button)
 
         # Live match count shown only while a query is active
         self.task_search_count = QLabel("")
@@ -560,6 +576,7 @@ class MainWindow(QMainWindow):
         self.list_layout.setSpacing(8)
         self.list_layout.setContentsMargins(0, 0, 0, 24)
         scroll_layout.addWidget(self.list_container)
+        scroll_layout.addWidget(self.archive)
 
 
         # Scheduled reminders (date + time), between the timers and the stats
@@ -871,8 +888,8 @@ class MainWindow(QMainWindow):
     def _apply_view_mode(self):
         """Sync container visibility, empty-label parent and button label."""
         is_list = self._view_mode == "list"
-        self.cards_scroll.setVisible(not is_list)
-        self.list_container.setVisible(is_list)
+        self.cards_scroll.setVisible(not is_list and not self.archive.status)
+        self.list_container.setVisible(is_list and not self.archive.status)
 
         # Keep the empty placeholder inside whichever container is visible
         if is_list:
@@ -922,13 +939,78 @@ class MainWindow(QMainWindow):
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
 
-    def _apply_task_filters(self, *_):
+    def _select_tasks(self, status):
+        for key, button in self.task_tabs.items():
+            button.setChecked(key == status)
+        self.cards_scroll.setVisible(not status and self._view_mode == "card")
+        self.list_container.setVisible(not status and self._view_mode == "list")
+        self.view_mode_btn.setEnabled(not status)
+        self.archive.refresh(status, self._categories, self._selected_category_id,
+                             self.task_search_input.text().lower().split(), reload=True)
+        self._apply_task_filters(refresh_archive=False)
+        self._main_scroll.verticalScrollBar().setValue(0)
+
+    def _archive_action(self, action, key, original_index=None):
+        try:
+            if action == "delete":
+                task = self.task_repo.archived_task(key)
+                if QMessageBox.question(
+                        self, "删除任务", f"删除「{task.name}」及其清单？此操作无法撤销。"
+                        "\n已记录的专注统计和独立计时任务会保留。",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+                self.task_repo.delete_archived(key)
+                self.timer_engine.remove_task(key)
+                for item in task.walk():
+                    self.board.forget(item.id)
+                self._select_tasks(self.archive.status)
+                self.board.message("已删除任务")
+                return
+            if action == "restart":
+                task = self.task_manager.restart_archived(key)
+            else:
+                task = self.task_manager.restore_task(key, running=action == "undo_running")
+        except (ValueError, sqlite3.Error) as error:
+            self.board.message(str(error) if isinstance(error, ValueError) else "操作失败，请重试")
+            return
+        self.board.toast.hide()
+        attached = {item.id for item in task.subtasks}
+        roots = [root for root in self.board.roots() if root.id not in attached]
+        roots.insert(original_index or 0, task)
+        self._rebuild_timer_cards(roots)
+        self._save_card_order()
+        self._select_tasks(None)
+        if self._timer_cards[task.id].isHidden():
+            self.task_search_input.clear()
+            if self._timer_cards[task.id].isHidden():
+                self.sidebar._on_category_clicked(None)
+        self.cards_scroll.horizontalScrollBar().setValue(0)
+        if original_index is not None:
+            area = self.cards_scroll if self._view_mode == "card" else self._main_scroll
+            QTimer.singleShot(0, lambda: self._reveal_restored(area, key))
+        self._update_stats()
+        self.board.message("已重新开始" if action == "restart" else
+                           "已恢复计时" if task.status == TaskStatus.RUNNING else "已恢复到当前任务，计时已暂停")
+
+    def _reveal_restored(self, area, key):
+        if key in self._timer_cards and not self.archive.status:
+            area.ensureWidgetVisible(self._timer_cards[key], 8, 8)
+
+    def _apply_task_filters(self, *_, refresh_archive=True):
         """Show/hide timer cards by the category filter and search query.
 
         The query is split on whitespace into keywords combined with AND:
         keywords may appear in the timer name or its checklist.
         """
         keywords = self.task_search_input.text().lower().split()
+        self.task_tabs[None].setText(f"当前任务 {len(self._timer_cards)}")
+        if self.archive.status:
+            if refresh_archive:
+                self.archive.refresh(self.archive.status, self._categories,
+                                     self._selected_category_id, keywords)
+            self.task_search_count.setText(f"{len(self.archive.matches)} 个匹配" if keywords else "")
+            return
         visible = 0
         for task_id, card in self._timer_cards.items():
             nodes = list(card.task.walk())
@@ -988,7 +1070,7 @@ class MainWindow(QMainWindow):
     def _remove_timer_card(self, task_id: int):
         """Remove a timer card."""
         if task_id in self._timer_cards:
-            self.board.forget(task_id)
+            self.board.forget(task_id, keep_state=self._timer_cards[task_id].task.status == TaskStatus.CANCELLED)
             card = self._timer_cards.pop(task_id)
             self._active_cards_layout().removeWidget(card)
             card.deleteLater()
@@ -1025,6 +1107,8 @@ class MainWindow(QMainWindow):
     # Event handlers
 
     def _start_new_timer(self, task: Task):
+        if self.archive.status:
+            self._select_tasks(None)
         self.task_manager.start_task(task.id)
         self._create_timer_card(task)
         self._move_card_to_front(task.id)
@@ -1424,6 +1508,8 @@ class MainWindow(QMainWindow):
         """Handle task completion."""
         self.board.reset()
         self.notification_service.notify_task_completed(task, self)
+        if self.archive.status:
+            self._select_tasks(self.archive.status)
         self._update_stats()
 
     def _on_timer_tick(self, task_id: int):
@@ -1475,14 +1561,25 @@ class MainWindow(QMainWindow):
     def _on_card_stop(self, task_id: int):
         """Handle card stop button."""
         task = self.timer_engine.get_task(task_id)
-        self._release_children(task)
-        if task.pinned:
-            task.pinned = False
-            self.task_repo.update(task)
-        else:
-            self.task_manager.stop_task(task_id)
+        if not task or task_id not in self._timer_cards:
+            return
+        running = task.status == TaskStatus.RUNNING
+        index = self.board.roots().index(task)
+        try:
+            released = self.task_manager.stop_task(task_id)
+        except sqlite3.Error:
+            self.board.message("停止失败，任务仍保留在当前列表")
+            return
+        for child in released:
+            self._create_timer_card(child)
         self._remove_timer_card(task_id)
         self._update_stats()
+        if task.done:
+            self.board.message("已移至「已完成」")
+        else:
+            self.board.message("已移至「已停止」", undo=True,
+                               callback=lambda: self._archive_action(
+                                   "undo_running" if running else "restore", task_id, index))
 
     def _on_notebook_requested(self, task_name: str):
         """Open notebook dialog for a task name."""
@@ -1823,6 +1920,16 @@ class MainWindow(QMainWindow):
         theme = DARK_THEME if self._dark_mode else LIGHT_THEME
         self.setStyleSheet(theme.get_stylesheet())
         self._style_main_scroll()
+        self.archive.set_theme(self._dark_mode)
+        for button in self.task_tabs.values():
+            button.setStyleSheet(f"""
+                QPushButton {{ background:{theme.surface}; color:{theme.text_primary};
+                    border:1px solid {theme.border}; border-radius:8px;
+                    font-size:13px; padding:0 12px; }}
+                QPushButton:hover {{ border-color:{theme.primary}; }}
+                QPushButton:checked {{ background:{theme.primary}; color:white;
+                    border-color:{theme.primary}; font-weight:600; }}
+            """)
 
         # Update theme button
         self.theme_btn.setText("☀️ 浅色" if self._dark_mode else "🌙 深色")
@@ -2039,19 +2146,20 @@ class MainWindow(QMainWindow):
         item = layout.takeAt(src_idx)
         layout.insertItem(first_card_idx, item)
 
-        order_mapping = []
-        for i in range(layout.count()):
-            w = layout.itemAt(i).widget()
-            if isinstance(w, TimerCard):
-                w.task.display_order = len(order_mapping)
-                order_mapping.append((w.task.display_order, w.task.id))
-        self.task_repo.update_display_orders(order_mapping)
+        self._save_card_order()
 
         # Scroll back to the start so the just-activated card is visible.
         if self._view_mode == "card":
             self.cards_scroll.horizontalScrollBar().setValue(0)
         else:
             self._main_scroll.verticalScrollBar().setValue(0)
+
+    def _save_card_order(self):
+        order_mapping = []
+        for index, task in enumerate(self.board.roots()):
+            task.display_order = index
+            order_mapping.append((index, task.id))
+        self.task_repo.update_display_orders(order_mapping)
 
     def closeEvent(self, event):
         """Handle window close - minimize to tray instead of quitting."""

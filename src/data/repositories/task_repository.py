@@ -1,7 +1,7 @@
 """Task data repository."""
 
 from typing import List, Optional
-from datetime import datetime, date
+from datetime import date
 
 from src.models import Task, TaskStatus
 from src.data.database import Database
@@ -37,6 +37,10 @@ class TaskRepository:
             if not self.db.execute(f"UPDATE tasks SET {fields} WHERE id=:id",
                                    dict(values, id=task.id)).rowcount:
                 raise ValueError("任务已不存在")
+            # A later move, stop or completion supersedes any prior owner.
+            if (not task.checklist_only and (task.parent_id is not None
+                    or task.status == TaskStatus.CANCELLED or (task.done and not task.pinned))):
+                self.db.execute("DELETE FROM released_branches WHERE child=?", (task.id,))
 
     def update(self, task: Task):
         with self.db.connection:
@@ -79,7 +83,7 @@ class TaskRepository:
 
     def get_all(self) -> List[Task]:
         """Get all tasks."""
-        cursor = self.db.execute("SELECT * FROM tasks WHERE parent_id IS NULL ORDER BY created_at DESC")
+        cursor = self.db.execute("SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) ORDER BY created_at DESC")
         return [self._row_to_task(row) for row in cursor.fetchall()]
 
     def get_active(self) -> List[Task]:
@@ -93,7 +97,7 @@ class TaskRepository:
     def get_by_category(self, category_id: int) -> List[Task]:
         """Get tasks by category."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE parent_id IS NULL AND category_id=? ORDER BY created_at DESC",
+            "SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) AND category_id=? ORDER BY created_at DESC",
             (category_id,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -101,7 +105,7 @@ class TaskRepository:
     def get_by_status(self, status: TaskStatus) -> List[Task]:
         """Get tasks by status."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE parent_id IS NULL AND status=? ORDER BY created_at DESC",
+            "SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? ORDER BY created_at DESC",
             (status.value,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -111,7 +115,7 @@ class TaskRepository:
         today = date.today().isoformat()
         cursor = self.db.execute(
             """SELECT * FROM tasks
-               WHERE status=? AND date(completed_at)=?
+               WHERE id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? AND date(completed_at)=?
                ORDER BY completed_at DESC""",
             (TaskStatus.COMPLETED.value, today)
         )
@@ -121,61 +125,84 @@ class TaskRepository:
         """Get tasks completed between two dates."""
         cursor = self.db.execute(
             """SELECT * FROM tasks
-               WHERE status=? AND date(completed_at) BETWEEN ? AND ?
+               WHERE id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? AND date(completed_at) BETWEEN ? AND ?
                ORDER BY completed_at DESC""",
             (TaskStatus.COMPLETED.value, start_date.isoformat(), end_date.isoformat())
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
 
-    def record_completion(self, task: Task):
-        """Record task completion in history."""
-        today = date.today().isoformat()
-        self.db.execute(
-            """INSERT INTO task_history (task_id, category_id, duration_seconds,
-               elapsed_seconds, completed_at, date)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (task.id, task.category_id, task.duration_seconds,
-             task.elapsed_seconds, task.completed_at.isoformat(), today)
-        )
-
-        # Update daily stats
-        self.db.execute(
-            """INSERT INTO daily_stats (date, total_tasks, completed_tasks, total_focus_seconds)
-               VALUES (?, 0, 1, ?)
-               ON CONFLICT(date) DO UPDATE SET
-               completed_tasks = completed_tasks + 1,
-               total_focus_seconds = total_focus_seconds + ?""",
-            (today, task.elapsed_seconds, task.elapsed_seconds)
-        )
-        self.db.commit()
-
-    def record_stop(self, task: Task):
-        """Record a manually-stopped task's focus time in history.
-
-        Unlike record_completion, the elapsed time counts toward history and
-        daily focus stats, but the completed-task counter is left untouched
-        (the task wasn't finished).
-        """
-        if task.elapsed_seconds <= 0:
+    def record_interval(self, task: Task):
+        """Write only new focus time, in the transaction saving this task."""
+        recorded = self.db.execute(
+            "SELECT COALESCE(SUM(elapsed_seconds),0) FROM task_history WHERE task_id=?",
+            (task.id,)).fetchone()[0]
+        seconds = max(0, task.elapsed_seconds - recorded)
+        if not seconds and not task.done:
             return
-        today = date.today().isoformat()
-        ended_at = (task.completed_at or datetime.now()).isoformat()
+        day = task.completed_at.date().isoformat()
         self.db.execute(
             """INSERT INTO task_history (task_id, category_id, duration_seconds,
-               elapsed_seconds, completed_at, date)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (task.id, task.category_id, task.duration_seconds,
-             task.elapsed_seconds, ended_at, today)
-        )
-
+               elapsed_seconds, completed_at, date) VALUES (?, ?, ?, ?, ?, ?)""",
+            (task.id, task.category_id, task.duration_seconds, seconds,
+             task.completed_at.isoformat(), day))
         self.db.execute(
             """INSERT INTO daily_stats (date, total_tasks, completed_tasks, total_focus_seconds)
-               VALUES (?, 0, 0, ?)
+               VALUES (?, 0, ?, ?)
                ON CONFLICT(date) DO UPDATE SET
-               total_focus_seconds = total_focus_seconds + ?""",
-            (today, task.elapsed_seconds, task.elapsed_seconds)
-        )
-        self.db.commit()
+               completed_tasks = completed_tasks + excluded.completed_tasks,
+               total_focus_seconds = total_focus_seconds + excluded.total_focus_seconds""",
+            (day, int(task.done), seconds))
+
+    def archived(self, status):
+        """Load a tab in one query, including attached checklists and live links."""
+        rows = self.db.execute("""
+            WITH RECURSIVE tree(id) AS (
+                SELECT id FROM tasks WHERE parent_id IS NULL AND NOT pinned
+                  AND status=? AND id NOT IN (SELECT task_id FROM hidden_tasks)
+                UNION SELECT t.id FROM tasks t JOIN tree ON t.parent_id=tree.id
+                UNION SELECT r.child FROM released_branches r JOIN tree ON r.owner=tree.id
+            )
+            SELECT t.*, r.owner, r.position FROM tree JOIN tasks t ON tree.id=t.id
+            LEFT JOIN released_branches r ON r.child=t.id AND r.owner IN (SELECT id FROM tree)
+            ORDER BY COALESCE(r.position,t.display_order), t.id
+        """, (status.value,)).fetchall()
+        nodes = {row["id"]: self._node(row) for row in rows}
+        roots = []
+        for row in rows:
+            node = nodes[row["id"]]
+            parent = node.parent_id or row["owner"]
+            if parent:
+                nodes[parent].subtasks.append(node)
+            else:
+                roots.append(node)
+        return sorted(roots, key=lambda t: (t.completed_at or t.started_at or t.created_at,
+                                            t.id), reverse=True)
+
+    def archived_task(self, key):
+        row = self.db.execute("""SELECT * FROM tasks WHERE id=? AND parent_id IS NULL
+            AND NOT pinned AND status IN ('completed','cancelled')
+            AND id NOT IN (SELECT task_id FROM hidden_tasks)""", (key,)).fetchone()
+        if not row:
+            raise ValueError("任务状态已改变，请重新选择")
+        return self._row_to_task(row)
+
+    def delete_archived(self, key):
+        with self.db.connection:
+            task = self.archived_task(key)
+            self.db.execute("DELETE FROM released_branches WHERE owner=?", (key,))
+            for item in reversed(list(task.walk())):
+                self.remove_or_hide(item.id)
+
+    def remove_or_hide(self, key):
+        # Keep the identity needed by the statistics charts.
+        if self.db.execute("SELECT 1 FROM task_history WHERE task_id=?", (key,)).fetchone():
+            self.db.execute("INSERT OR IGNORE INTO hidden_tasks VALUES (?)", (key,))
+            self.db.execute("DELETE FROM released_branches WHERE child=? OR owner=?", (key, key))
+            self.db.execute("""UPDATE tasks SET parent_id=NULL,pinned=0,notes='',
+                status=CASE WHEN status='completed' THEN status ELSE 'cancelled' END
+                WHERE id=?""", (key,))
+        else:
+            self.db.execute("DELETE FROM tasks WHERE id=?", (key,))
 
     def update_display_orders(self, order_mapping: list):
         """Batch update display_order for multiple tasks.

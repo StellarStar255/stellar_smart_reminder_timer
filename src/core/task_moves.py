@@ -123,11 +123,7 @@ class TaskMoves:
             for _, copy in changes:
                 self.repo.write(copy)
             for node in reversed(removed):
-                # Completed timers can be referenced by immutable history entries.
-                if db.execute("SELECT 1 FROM task_history WHERE task_id=?", (node.id,)).fetchone():
-                    db.execute("UPDATE tasks SET parent_id=NULL,pinned=0 WHERE id=?", (node.id,))
-                else:
-                    db.execute("DELETE FROM tasks WHERE id=?", (node.id,))
+                self.repo.remove_or_hide(node.id)
         for child, copy in changes:
             vars(child).update(vars(copy))
             if not child.checklist_only:

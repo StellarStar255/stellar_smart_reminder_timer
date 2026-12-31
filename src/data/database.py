@@ -177,6 +177,13 @@ class Database:
 
         if not any(row["name"] == "parent_id" for row in self.execute("PRAGMA table_info(tasks)")):
             self._normalize_checklists()
+        self.execute("CREATE INDEX IF NOT EXISTS focus_by_task ON task_history(task_id)")
+        self.execute("""CREATE TABLE IF NOT EXISTS hidden_tasks (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE)""")
+        self.execute("""CREATE TABLE IF NOT EXISTS released_branches (
+            child INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            owner INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL, original_category INTEGER)""")
         self._backfill_stopped_task_history()
 
     def _normalize_checklists(self):

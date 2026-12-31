@@ -176,6 +176,7 @@ class TimerCard(QFrame):
         """)
 
         self.stop_btn = QPushButton("停止")
+        self.stop_btn.setToolTip("停止计时，稍后可从「已停止」恢复")
         self.stop_btn.clicked.connect(self._on_stop)
         self.stop_btn.setStyleSheet("""
             QPushButton {
@@ -375,6 +376,7 @@ class TimerCard(QFrame):
             self.toggle_btn.setEnabled(False)
             status = "已完成"
             self.stop_btn.setText("收起")
+            self.stop_btn.setToolTip("移至「已完成」")
             self.stop_btn.setEnabled(True)
 
         else:
@@ -511,7 +513,7 @@ class TimerCard(QFrame):
             toggle_action = menu.addAction("暂停")
         elif self.task.status == TaskStatus.PAUSED:
             toggle_action = menu.addAction("继续")
-        stop_action = menu.addAction("停止")
+        stop_action = menu.addAction("收起" if self.task.done else "停止")
 
         action = menu.exec(self.mapToGlobal(pos))
         if action == add_action:

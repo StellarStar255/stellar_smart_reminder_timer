@@ -10,7 +10,7 @@ from src.models import Task, TaskStatus, Preset
 from src.data.database import Database
 from src.data.repositories import TaskRepository, CategoryRepository, PresetRepository
 from src.core.timer_engine import TimerEngine
-from src.core.task_moves import as_timer
+from src.core.task_moves import as_timer, PROMOTED_SECONDS
 
 
 class TaskManager(QObject):
@@ -86,19 +86,89 @@ class TaskManager(QObject):
             self.task_updated.emit(task)
 
     def stop_task(self, task_id: int):
-        """Stop a task timer, recording accumulated focus time in history."""
+        """Commit the stop and branch positions before touching live timers."""
         task = self.timer_engine.get_task(task_id)
-        was_active = task is not None and task.is_active
+        if not task or task.parent_id is not None or not (task.is_active or task.pinned):
+            return []
+        ended = replace(task, pinned=False, completed_at=task.completed_at or datetime.now(),
+                        status=TaskStatus.COMPLETED if task.pinned else TaskStatus.CANCELLED)
+        with self.db.connection:
+            changes = self._stage_release(task)
+            if task.is_active:
+                for item, _ in changes:
+                    self.db.execute("""INSERT INTO released_branches
+                        (child,owner,position,original_category) VALUES (?,?,?,?)""",
+                                    (item.id, task.id, item.display_order,
+                                     item.category_id if item.checklist_only else None))
+            self.task_repo.write(ended)
+            if not task.completed_at:
+                self.task_repo.record_interval(ended)
         self.timer_engine.stop(task_id)
-        if not task:
-            return
-        # Only a stop that actually cancelled an active timer gets recorded,
-        # so repeated stops can't double-count the elapsed time.
-        if was_active and task.status == TaskStatus.CANCELLED:
-            task.completed_at = datetime.now()
-            self.task_repo.record_stop(task)
-        self.task_repo.update(task)
+        vars(task).update(vars(ended))
+        released = self._finish_release(task, changes)
         self.task_updated.emit(task)
+        return released
+
+    def restore_task(self, key, running=False):
+        task = self.task_repo.archived_task(key)
+        if task.status != TaskStatus.CANCELLED:
+            raise ValueError("已完成的任务可以重新开始")
+        task.status = TaskStatus.RUNNING if running else TaskStatus.PAUSED
+        task.completed_at = None
+        changes = []
+        with self.db.connection:
+            self.task_repo.write(task)
+            for row in self.db.execute("SELECT * FROM released_branches WHERE owner=?",
+                                       (key,)).fetchall():
+                item = self.timer_engine.get_task(row["child"])
+                if not item or item.parent_id is not None or not (item.is_active or item.pinned):
+                    continue
+                copy = replace(item, parent_id=key, pinned=False, display_order=row["position"])
+                if (row["original_category"] is not None and not item.started_at
+                        and not item.elapsed_seconds and item.duration_seconds == PROMOTED_SECONDS
+                        and item.category_id == task.category_id):
+                    copy.checklist_only = True
+                    copy.duration_seconds = 0
+                    copy.category_id = row["original_category"]
+                    if not copy.done:
+                        copy.status = TaskStatus.PENDING
+                self.task_repo.write(copy)
+                changes.append((item, copy))
+            self.db.execute("DELETE FROM released_branches WHERE owner=?", (key,))
+        for item, copy in changes:
+            if copy.checklist_only:
+                self.timer_engine.remove_task(item.id)
+            vars(item).update(vars(copy))
+            task.subtasks.append(item)
+        task.subtasks.sort(key=lambda t: (t.display_order, t.id))
+        self._activate_archived(task)
+        return task
+
+    def _activate_archived(self, task):
+        # The intended state has already committed. Start the live clock only now.
+        running = task.status == TaskStatus.RUNNING
+        task.status = TaskStatus.PAUSED
+        self.timer_engine.add_task(task)
+        if running:
+            self.timer_engine.start(task.id)
+
+    def restart_archived(self, key):
+        original = self.task_repo.archived_task(key)
+        task = Task(original.name, original.duration_seconds, original.category_id,
+                    notes=original.notes, status=TaskStatus.RUNNING, started_at=datetime.now())
+        # A new interval owns a fresh checklist. Never duplicate independent timers.
+        stack = [(original, task)]
+        while stack:
+            source, target = stack.pop()
+            for child in source.subtasks:
+                if child.checklist_only:
+                    clone = target.new_item(child.name)
+                    clone.notes = child.notes
+                    target.subtasks.append(clone)
+                    stack.append((child, clone))
+        self.task_repo.create(task)
+        self._activate_archived(task)
+        return task
 
     def toggle_task(self, task_id: int):
         """Toggle task between running and paused."""
@@ -171,12 +241,15 @@ class TaskManager(QObject):
 
     def release_timers(self, parent):
         """Keep independent timers accessible after their parent leaves the board."""
+        with self.db.connection:
+            changes = self._stage_release(parent)
+        return self._finish_release(parent, changes)
+
+    def _stage_release(self, parent):
         timers = [child for child in parent.subtasks
                   if any(not node.checklist_only for node in child.walk())]
-        if not timers:
-            return []
         changes = []
-        with self.db.connection:
+        if timers:
             order = self.db.execute("""SELECT COALESCE(MAX(display_order),-1)+1 FROM tasks
                 WHERE parent_id IS NULL AND (status IN ('running','paused') OR pinned)""").fetchone()[0]
             for i, item in enumerate(timers):
@@ -184,6 +257,10 @@ class TaskManager(QObject):
                 copy = as_timer(copy, parent)
                 self.task_repo.write(copy)
                 changes.append((item, copy))
+        return changes
+
+    def _finish_release(self, parent, changes):
+        timers = [item for item, _ in changes]
         for item, copy in changes:
             vars(item).update(vars(copy))
             self.timer_engine.add_task(item)
@@ -227,8 +304,9 @@ class TaskManager(QObject):
         """Handle timer completion."""
         task = self.timer_engine.get_task(task_id)
         if task:
-            self.task_repo.update(task)
-            self.task_repo.record_completion(task)
+            with self.db.connection:
+                self.task_repo.write(task)
+                self.task_repo.record_interval(task)
             self.task_completed.emit(task)
 
     def _on_timer_tick(self, task_id: int):

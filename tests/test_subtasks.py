@@ -765,3 +765,159 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(self.repo.get_by_id(leaf.id).category_id, target.category_id)
         self.assertEqual(self.repo.get_by_id(source.id).category_id, 1)
         self.assertEqual(w.board.roots(), self.repo.get_active())
+
+    def test_stop_undo_resume_and_finish_counts_only_new_seconds(self):
+        w = self.window()
+        w._on_card_toggle(1)
+        w._timer_cards[1].stop_btn.click()
+        self.assertNotIn(1, w._timer_cards)
+        w.board.toast.click()
+        self.assertTrue(w.timer_engine._timers[1].isActive())
+        w.timer_engine._on_tick(1)
+        w._on_card_stop(1)
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        row = w.archive.rows.itemAt(0).widget()
+        next(b for b in row.findChildren(QPushButton) if b.text() == "恢复").click()
+        self.assertEqual(w.board.roots()[0].status, TaskStatus.PAUSED)
+        self.assertEqual(w.board.roots()[0].remaining_seconds, 1182)
+        w._on_card_stop(1)
+        w.board.toast.click()
+        self.assertEqual(w.timer_engine.get_task(1).status, TaskStatus.PAUSED)
+        w.timer_engine.get_task(1).duration_seconds = 19
+        w._on_card_toggle(1)
+        with patch.object(w.notification_service, "_start_continuous_alarm"), \
+                patch.object(w.notification_service, "_send_system_notification"), \
+                patch("src.ui.main_window.InAppNotificationDialog") as dialog:
+            dialog.return_value.should_restart.return_value = False
+            w.timer_engine._on_tick(1)
+        stats = w.stats_engine.get_today_stats()
+        self.assertEqual((stats.total_focus_seconds, stats.completed_tasks), (19, 1))
+        self.assertEqual(w.stats_engine.get_task_time_distribution(days=1)[0].task_count, 1)
+        self.assertEqual(self.repo.archived(TaskStatus.CANCELLED), [])
+        w.task_tabs[TaskStatus.COMPLETED].click()
+        self.assertEqual([t.id for t in w.archive.matches], [1])
+        w._archive_action("restart", 1)
+        new = w.board.roots()[0]
+        self.assertNotIn(new.id, (1, 2))
+        self.assertEqual((new.remaining_seconds, new.status), (19, TaskStatus.RUNNING))
+        self.assertEqual(self.repo.get_by_id(1).status, TaskStatus.COMPLETED)
+
+    def test_archive_search_linked_branch_restart_and_restore(self):
+        w, panel, branch, leaf = self.tree()
+        w._toggle_view_mode()
+        w._on_card_toggle(2)
+        w._on_card_stop(1)
+        w.task_manager.save_timers()
+        w.timer_engine.stop_all()
+        w.hide()
+        self.db.initialize()
+        w = self.window()
+        w.task_search_input.setText("读书 古地图")
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        w.sidebar._on_category_clicked(w._categories[2])
+        self.assertFalse(w.archive.matches)
+        w.sidebar._on_category_clicked(w._categories[1])
+        self.assertEqual([t.id for t in w.archive.matches], [1])
+        w._archive_action("restore", 1)
+        self.assertEqual(set(w._timer_cards), {1})
+        first, second = w.board.roots()[0].subtasks
+        self.assertTrue(first.checklist_only)
+        self.assertEqual((first.id, second.id), (branch.id, leaf.id))
+        self.assertIs(first.subtasks[1], w.timer_engine.get_task(2))
+        self.assertTrue(w.timer_engine._timers[2].isActive())
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+
+    def test_restore_does_not_steal_reassigned_child(self):
+        from src.core.task_moves import Move
+        self.repo.create(Task("图书馆", 60, 1, status=TaskStatus.PAUSED))
+        w = self.window()
+        w.board.apply(Move(2, 1, 0))
+        w._on_card_stop(1)
+        w.board.apply(Move(2, 3, 0))
+        w._archive_action("restore", 1)
+        self.assertFalse(w._timer_cards[1].task.subtasks)
+        self.assertEqual(w.timer_engine.get_task(2).parent_id, 3)
+
+    def test_old_stops_restart_delete_and_keep_stats(self):
+        task = self.repo.get_by_id(1)
+        task.status = TaskStatus.CANCELLED
+        task.subtasks.append(task.new_item("借书证", True))
+        self.repo.update(task)
+        self.repo.save_items(task)
+        self.db.initialize()
+        w = self.window()
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        w.task_search_input.setText("借书证")
+        self.assertTrue(w.archive.matches[0].subtasks[0].done)
+        w._archive_action("restart", 1)
+        new = w.board.roots()[0]
+        self.assertFalse(new.subtasks[0].done)
+        self.assertNotEqual(new.subtasks[0].id, task.subtasks[0].id)
+        self.assertEqual(new.elapsed_seconds, 0)
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            w._archive_action("delete", 1)
+        self.assertEqual(len(w.archive.matches), 1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            w._archive_action("delete", 1)
+        self.db.initialize()
+        self.assertFalse(self.repo.archived(TaskStatus.CANCELLED))
+        self.assertEqual(w.stats_engine.get_today_stats().total_focus_seconds, 17)
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_failed_stop_keeps_tree_and_clock(self):
+        w, panel, branch, leaf = self.tree()
+        w._on_card_toggle(1)
+        self.db.execute("""CREATE TRIGGER block_stop BEFORE INSERT ON task_history
+                           BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+        w._on_card_stop(1)
+        self.assertTrue(w.timer_engine._timers[1].isActive())
+        self.assertEqual(w.board.roots(), self.repo.get_active())
+        self.assertFalse(self.db.execute("SELECT * FROM released_branches").fetchall())
+
+    def test_cross_day_restore_and_undo_order(self):
+        from datetime import datetime, timedelta
+        w = self.window()
+        yesterday = datetime.now() - timedelta(days=1)
+        with patch("src.core.task_manager.datetime") as clock:
+            clock.now.return_value = yesterday
+            w._timer_cards[2].stop_btn.click()
+        w.board.toast.click()
+        self.assertEqual([t.id for t in w.board.roots()], [1, 2])
+        w.task_manager.resume_task(2)
+        self.assertTrue(w.timer_engine._timers[2].isActive())
+        w.timer_engine._on_tick(2)
+        w._on_card_stop(2)
+        self.assertEqual(w.stats_engine.get_today_stats().total_focus_seconds, 1)
+        self.assertEqual(w.stats_engine.get_task_time_distribution(days=2)[0].total_seconds, 18)
+        self.assertEqual(self.repo.archived_task(2).elapsed_seconds, 18)
+
+    def test_archive_pagination_details_and_menu(self):
+        from PyQt6.QtWidgets import QPlainTextEdit
+        for i in range(25):
+            self.repo.create(Task(f"星座观测 {i}", 300, 1, status=TaskStatus.CANCELLED,
+                                  notes="北斗七星", elapsed_seconds=0))
+        w = self.window()
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        self.assertEqual(w.archive.offset, 20)
+        w.archive.more.click()
+        self.assertEqual(w.archive.offset, 25)
+        self.assertTrue(w.archive.more.isHidden())
+        w.task_search_input.setText("星座 24")
+        self.assertEqual(len(w.archive.matches), 1)
+        buttons = w.archive.rows.itemAt(0).widget().findChildren(QPushButton)
+        content = []
+
+        def inspect_details():
+            dialog = QApplication.activeModalWidget()
+            content.append(dialog.findChild(QPlainTextEdit).toPlainText())
+            dialog.accept()
+
+        QTimer.singleShot(15, inspect_details)
+        next(b for b in buttons if b.text() == "详情").click()
+        self.assertIn("北斗七星", content[0])
+        menu = next(b.menu() for b in buttons if b.menu())
+        next(a for a in menu.actions() if a.text() == "重新开始").trigger()
+        self.assertEqual(w.board.roots()[0].name, "星座观测 24")
+        self.assertEqual(w.timer_engine.running_count, 1)
+        self.assertEqual(len(self.repo.archived(TaskStatus.CANCELLED)), 25)

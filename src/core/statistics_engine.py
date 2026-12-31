@@ -156,7 +156,7 @@ class StatisticsEngine:
 
         cursor = self.db.execute(
             """SELECT c.id, c.name, c.color,
-                      COUNT(h.id) as task_count,
+                      COUNT(DISTINCT h.task_id) as task_count,
                       COALESCE(SUM(h.elapsed_seconds), 0) as total_seconds
                FROM categories c
                LEFT JOIN task_history h ON c.id = h.category_id
@@ -219,7 +219,7 @@ class StatisticsEngine:
             start_date = (date.today() - timedelta(days=days - 1)).isoformat()
             cursor = self.db.execute(
                 """SELECT t.name, c.color,
-                          COUNT(h.id) as task_count,
+                          COUNT(DISTINCT h.task_id) as task_count,
                           COALESCE(SUM(h.elapsed_seconds), 0) as total_seconds
                    FROM task_history h
                    JOIN tasks t ON h.task_id = t.id
@@ -258,7 +258,7 @@ class StatisticsEngine:
         """Get time distribution by category for a custom date range."""
         cursor = self.db.execute(
             """SELECT c.id, c.name, c.color,
-                      COUNT(h.id) as task_count,
+                      COUNT(DISTINCT h.task_id) as task_count,
                       COALESCE(SUM(h.elapsed_seconds), 0) as total_seconds
                FROM categories c
                LEFT JOIN task_history h ON c.id = h.category_id
@@ -283,7 +283,7 @@ class StatisticsEngine:
         """Get total time spent per task name for a custom date range."""
         cursor = self.db.execute(
             """SELECT t.name, c.color,
-                      COUNT(h.id) as task_count,
+                      COUNT(DISTINCT h.task_id) as task_count,
                       COALESCE(SUM(h.elapsed_seconds), 0) as total_seconds
                FROM task_history h
                JOIN tasks t ON h.task_id = t.id
