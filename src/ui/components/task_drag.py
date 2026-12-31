@@ -9,10 +9,10 @@ from PyQt6.QtWidgets import QApplication, QLabel
 TASK_MIME = "application/x-stellar-board-task"
 
 
-def drag_task(widget, task):
+def drag_task(widget, task, mime_type=TASK_MIME):
     drag = QDrag(widget.window())
     mime = QMimeData()
-    mime.setData(TASK_MIME, str(task.id).encode())
+    mime.setData(mime_type, str(task.id).encode())
     drag.setMimeData(mime)
     preview = QPixmap(180, 34)
     preview.fill(Qt.GlobalColor.transparent)

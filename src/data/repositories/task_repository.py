@@ -7,6 +7,9 @@ from src.models import Task, TaskStatus
 from src.data.database import Database
 
 
+TRASH = "trash"
+
+
 class TaskRepository:
     """Repository for task data operations."""
 
@@ -83,7 +86,9 @@ class TaskRepository:
 
     def get_all(self) -> List[Task]:
         """Get all tasks."""
-        cursor = self.db.execute("SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) ORDER BY created_at DESC")
+        cursor = self.db.execute("""SELECT * FROM tasks WHERE parent_id IS NULL
+            AND id NOT IN (SELECT task_id FROM hidden_tasks UNION ALL SELECT task_id FROM task_trash)
+            ORDER BY created_at DESC""")
         return [self._row_to_task(row) for row in cursor.fetchall()]
 
     def get_active(self) -> List[Task]:
@@ -97,7 +102,9 @@ class TaskRepository:
     def get_by_category(self, category_id: int) -> List[Task]:
         """Get tasks by category."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) AND category_id=? ORDER BY created_at DESC",
+            """SELECT * FROM tasks WHERE parent_id IS NULL AND category_id=?
+               AND id NOT IN (SELECT task_id FROM hidden_tasks UNION ALL SELECT task_id FROM task_trash)
+               ORDER BY created_at DESC""",
             (category_id,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -105,7 +112,9 @@ class TaskRepository:
     def get_by_status(self, status: TaskStatus) -> List[Task]:
         """Get tasks by status."""
         cursor = self.db.execute(
-            "SELECT * FROM tasks WHERE parent_id IS NULL AND id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? ORDER BY created_at DESC",
+            """SELECT * FROM tasks WHERE parent_id IS NULL AND status=?
+               AND id NOT IN (SELECT task_id FROM hidden_tasks UNION ALL SELECT task_id FROM task_trash)
+               ORDER BY created_at DESC""",
             (status.value,)
         )
         return [self._row_to_task(row) for row in cursor.fetchall()]
@@ -115,7 +124,8 @@ class TaskRepository:
         today = date.today().isoformat()
         cursor = self.db.execute(
             """SELECT * FROM tasks
-               WHERE id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? AND date(completed_at)=?
+               WHERE id NOT IN (SELECT task_id FROM hidden_tasks UNION ALL SELECT task_id FROM task_trash)
+                 AND status=? AND date(completed_at)=?
                ORDER BY completed_at DESC""",
             (TaskStatus.COMPLETED.value, today)
         )
@@ -125,7 +135,8 @@ class TaskRepository:
         """Get tasks completed between two dates."""
         cursor = self.db.execute(
             """SELECT * FROM tasks
-               WHERE id NOT IN (SELECT task_id FROM hidden_tasks) AND status=? AND date(completed_at) BETWEEN ? AND ?
+               WHERE id NOT IN (SELECT task_id FROM hidden_tasks UNION ALL SELECT task_id FROM task_trash)
+                 AND status=? AND date(completed_at) BETWEEN ? AND ?
                ORDER BY completed_at DESC""",
             (TaskStatus.COMPLETED.value, start_date.isoformat(), end_date.isoformat())
         )
@@ -155,17 +166,22 @@ class TaskRepository:
 
     def archived(self, status):
         """Load a tab in one query, including attached checklists and live links."""
+        state = None if status == TRASH else status.value
         rows = self.db.execute("""
             WITH RECURSIVE tree(id) AS (
                 SELECT id FROM tasks WHERE parent_id IS NULL AND NOT pinned
-                  AND status=? AND id NOT IN (SELECT task_id FROM hidden_tasks)
+                  AND status IN ('completed','cancelled')
+                  AND id NOT IN (SELECT task_id FROM hidden_tasks)
+                  AND ((? IS NULL AND id IN (SELECT task_id FROM task_trash))
+                       OR (status=? AND id NOT IN (SELECT task_id FROM task_trash)))
                 UNION SELECT t.id FROM tasks t JOIN tree ON t.parent_id=tree.id
                 UNION SELECT r.child FROM released_branches r JOIN tree ON r.owner=tree.id
             )
-            SELECT t.*, r.owner, r.position FROM tree JOIN tasks t ON tree.id=t.id
+            SELECT t.*, r.owner, r.position, bin.sequence FROM tree JOIN tasks t ON tree.id=t.id
+            LEFT JOIN task_trash bin ON bin.task_id=t.id
             LEFT JOIN released_branches r ON r.child=t.id AND r.owner IN (SELECT id FROM tree)
             ORDER BY COALESCE(r.position,t.display_order), t.id
-        """, (status.value,)).fetchall()
+        """, (state, state)).fetchall()
         nodes = {row["id"]: self._node(row) for row in rows}
         roots = []
         for row in rows:
@@ -175,20 +191,35 @@ class TaskRepository:
                 nodes[parent].subtasks.append(node)
             else:
                 roots.append(node)
+        if status == TRASH:
+            order = {row["id"]: row["sequence"] for row in rows}
+            return sorted(roots, key=lambda t: order[t.id], reverse=True)
         return sorted(roots, key=lambda t: (t.completed_at or t.started_at or t.created_at,
                                             t.id), reverse=True)
 
-    def archived_task(self, key):
+    def archived_task(self, key, *, trashed=False):
         row = self.db.execute("""SELECT * FROM tasks WHERE id=? AND parent_id IS NULL
             AND NOT pinned AND status IN ('completed','cancelled')
-            AND id NOT IN (SELECT task_id FROM hidden_tasks)""", (key,)).fetchone()
+            AND id NOT IN (SELECT task_id FROM hidden_tasks)
+            AND (id IN (SELECT task_id FROM task_trash))=?""", (key, trashed)).fetchone()
         if not row:
             raise ValueError("任务状态已改变，请重新选择")
         return self._row_to_task(row)
 
+    def set_trashed(self, key, trashed):
+        """Move a history entry without changing timers, checklists or focus totals."""
+        with self.db.connection:
+            task = self.archived_task(key, trashed=not trashed)
+            if trashed:
+                self.db.execute("INSERT INTO task_trash(task_id) VALUES (?)", (key,))
+            else:
+                self.db.execute("DELETE FROM task_trash WHERE task_id=?", (key,))
+        return task.status
+
     def delete_archived(self, key):
         with self.db.connection:
-            task = self.archived_task(key)
+            task = self.archived_task(key, trashed=True)
+            self.db.execute("DELETE FROM task_trash WHERE task_id=?", (key,))
             self.db.execute("DELETE FROM released_branches WHERE owner=?", (key,))
             for item in reversed(list(task.walk())):
                 self.remove_or_hide(item.id)

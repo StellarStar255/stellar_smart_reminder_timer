@@ -180,6 +180,9 @@ class Database:
         self.execute("CREATE INDEX IF NOT EXISTS focus_by_task ON task_history(task_id)")
         self.execute("""CREATE TABLE IF NOT EXISTS hidden_tasks (
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE)""")
+        self.execute("""CREATE TABLE IF NOT EXISTS task_trash (
+            sequence INTEGER PRIMARY KEY,
+            task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE)""")
         self.execute("""CREATE TABLE IF NOT EXISTS released_branches (
             child INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
             owner INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

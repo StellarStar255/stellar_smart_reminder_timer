@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton
 
 from src.data.database import Database
 from src.data.repositories import TaskRepository
+from src.data.repositories.task_repository import TRASH
 from src.models import Task, TaskStatus
 from src.ui.main_window import MainWindow
 
@@ -855,6 +856,8 @@ class TestSubtasks(unittest.TestCase):
         self.assertNotEqual(new.subtasks[0].id, task.subtasks[0].id)
         self.assertEqual(new.elapsed_seconds, 0)
         w.task_tabs[TaskStatus.CANCELLED].click()
+        w.archive.rows.itemAt(0).widget().findChild(QPushButton, "trash").click()
+        w.task_tabs[TRASH].click()
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             w._archive_action("delete", 1)
         self.assertEqual(len(w.archive.matches), 1)
@@ -938,3 +941,71 @@ class TestSubtasks(unittest.TestCase):
         self.db.execute("DROP TRIGGER block_reorder")
         w._archive_action("restore", 1)
         self.assertEqual(w.board.roots(), self.repo.get_active())
+
+    def test_trash_keeps_page_scroll_and_undo(self):
+        for i in range(55):
+            self.repo.create(Task("森林观测", 300, 1, status=TaskStatus.CANCELLED))
+        w = self.window()
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        w.archive.more.click()
+        QTest.qWait(45)
+        bar = w._main_scroll.verticalScrollBar()
+        bar.setValue(1400)
+        scroll = bar.value()
+        self.assertGreater(scroll, 1000)
+        row = w.archive.rows.itemAt(25).widget()
+        key = w.archive.matches[25].id
+        row.findChild(QPushButton, "trash").click()
+        QTest.qWait(45)
+        self.assertEqual((bar.value(), w.archive.offset), (scroll, 40))
+        self.assertEqual([t.id for t in self.repo.archived(TRASH)], [key])
+        w.board.toast.click()
+        self.assertFalse(self.repo.archived(TRASH))
+        self.assertEqual(w.archive.matches[25].id, key)
+
+    def test_trash_survives_restart_and_preserves_live_branch(self):
+        w, panel, branch, leaf = self.tree()
+        w._on_card_toggle(2)
+        w._on_card_stop(1)
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        w.archive.rows.itemAt(0).widget().findChild(QPushButton, "trash").click()
+        with self.assertRaises(ValueError):
+            w.task_manager.restore_task(1)
+        self.assertTrue(w.timer_engine._timers[2].isActive())
+        w.task_manager.save_timers()
+        w.timer_engine.stop_all()
+        w.hide()
+        self.db.initialize()
+        w = self.window()
+        w.task_tabs[TRASH].click()
+        w.task_search_input.setText("古地图")
+        self.assertEqual([t.id for t in w.archive.matches], [1])
+        row = w.archive.rows.itemAt(0).widget()
+        next(b for b in row.findChildren(QPushButton) if b.text() == "还原").click()
+        self.assertFalse(w.archive.matches)
+        w._archive_action("restore", 1)
+        self.assertEqual(w.timer_engine.get_task(2).parent_id, branch.id)
+        self.assertTrue(w.timer_engine._timers[2].isActive())
+        self.assertEqual(w.stats_engine.get_today_stats().total_focus_seconds, 17)
+
+    def test_completed_trash_restore_and_failed_purge(self):
+        w = self.window()
+        w.board.complete(w.board.roots()[0], True)
+        w._on_card_stop(1)
+        w.task_tabs[TaskStatus.COMPLETED].click()
+        w._archive_action("trash", 1)
+        self.assertFalse(w.archive.matches)
+        self.assertFalse(self.repo.get_by_status(TaskStatus.COMPLETED))
+        self.assertFalse(self.repo.get_today_completed())
+        self.repo.set_trashed(1, False)
+        self.assertTrue(self.repo.archived_task(1).done)
+        self.repo.set_trashed(1, True)
+        self.db.execute("""CREATE TRIGGER block_purge BEFORE INSERT ON hidden_tasks
+                           BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+        w.task_tabs[TRASH].click()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            w._archive_action("delete", 1)
+        self.assertEqual([t.id for t in self.repo.archived(TRASH)], [1])
+        self.assertEqual(w.stats_engine.get_today_stats().completed_tasks, 1)
+        with self.assertRaises(ValueError):
+            self.repo.set_trashed(2, True)

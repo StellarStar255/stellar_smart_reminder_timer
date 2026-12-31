@@ -19,7 +19,8 @@ from src.data.repositories import (
 from src.core.timer_engine import TimerEngine
 from src.core.task_moves import Move
 from src.ui.task_board import TaskBoard
-from src.ui.components.task_archive import TaskArchive
+from src.data.repositories.task_repository import TRASH
+from src.ui.components.task_archive import TaskArchive, TrashButton
 from src.core.task_manager import TaskManager
 from src.core.preset_manager import PresetManager
 from src.core.statistics_engine import StatisticsEngine
@@ -509,8 +510,13 @@ class MainWindow(QMainWindow):
         self.archive.action.connect(self._archive_action)
         self.task_tabs = {}
         for status, label in [(None, "当前任务"), (TaskStatus.CANCELLED, "已停止"),
-                              (TaskStatus.COMPLETED, "已完成")]:
-            button = QPushButton(label)
+                              (TaskStatus.COMPLETED, "已完成"), (TRASH, "回收站")]:
+            if status == TRASH:
+                button = TrashButton(label)
+                button.setObjectName("archiveTrash")
+                button.dropped.connect(self._trash_dropped, Qt.ConnectionType.QueuedConnection)
+            else:
+                button = QPushButton(label)
             button.setCheckable(True)
             button.setChecked(status is None)
             button.setFixedHeight(32)
@@ -939,23 +945,39 @@ class MainWindow(QMainWindow):
         # Re-apply the current category/search filters to the fresh cards
         self._apply_task_filters()
 
-    def _select_tasks(self, status):
+    def _trash_dropped(self, key):
+        self._archive_action("trash", key)
+
+    def _select_tasks(self, status, *, keep_page=False):
         for key, button in self.task_tabs.items():
             button.setChecked(key == status)
         self.cards_scroll.setVisible(not status and self._view_mode == "card")
         self.list_container.setVisible(not status and self._view_mode == "list")
         self.view_mode_btn.setEnabled(not status)
         self.archive.refresh(status, self._categories, self._selected_category_id,
-                             self.task_search_input.text().lower().split(), reload=True)
+                             self.task_search_input.text().lower().split(), reload=True, keep_page=keep_page)
         self._apply_task_filters(refresh_archive=False)
-        self._main_scroll.verticalScrollBar().setValue(0)
+        if not keep_page:
+            self._main_scroll.verticalScrollBar().setValue(0)
 
     def _archive_action(self, action, key, original_index=None):
         try:
+            if action in ("trash", "untrash"):
+                moving = action == "trash"
+                status = self.task_repo.set_trashed(key, moving)
+                if self.archive.status:
+                    self._select_tasks(self.archive.status, keep_page=True)
+                if moving:
+                    self.board.message("已移入回收站", undo=True,
+                                       callback=lambda: self._archive_action("untrash", key))
+                else:
+                    self.board.message("已还原到「已完成」" if status == TaskStatus.COMPLETED
+                                       else "已还原到「已停止」")
+                return
             if action == "delete":
-                task = self.task_repo.archived_task(key)
+                task = self.task_repo.archived_task(key, trashed=True)
                 if QMessageBox.question(
-                        self, "删除任务", f"删除「{task.name}」及其清单？此操作无法撤销。"
+                        self, "永久删除任务", f"永久删除「{task.name}」及其清单？此操作无法撤销。"
                         "\n已记录的专注统计和独立计时任务会保留。",
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -964,8 +986,8 @@ class MainWindow(QMainWindow):
                 self.timer_engine.remove_task(key)
                 for item in task.walk():
                     self.board.forget(item.id)
-                self._select_tasks(self.archive.status)
-                self.board.message("已删除任务")
+                self._select_tasks(self.archive.status, keep_page=True)
+                self.board.message("已永久删除任务")
                 return
             if action == "restart":
                 task = self.task_manager.restart_archived(key)
@@ -1509,7 +1531,7 @@ class MainWindow(QMainWindow):
         self.board.reset()
         self.notification_service.notify_task_completed(task, self)
         if self.archive.status:
-            self._select_tasks(self.archive.status)
+            self._select_tasks(self.archive.status, keep_page=True)
         self._update_stats()
 
     def _on_timer_tick(self, task_id: int):
@@ -1927,6 +1949,7 @@ class MainWindow(QMainWindow):
                     border:1px solid {theme.border}; border-radius:8px;
                     font-size:13px; padding:0 12px; }}
                 QPushButton:hover {{ border-color:{theme.primary}; }}
+                QPushButton#archiveTrash:pressed {{ background:{theme.error}; color:white; }}
                 QPushButton:checked {{ background:{theme.primary}; color:white;
                     border-color:{theme.primary}; font-weight:600; }}
             """)

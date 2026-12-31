@@ -5,12 +5,69 @@ from html import escape
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMenu,
+    QApplication, QStyle, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMenu,
     QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from src.data.repositories.task_repository import TRASH
+from src.ui.components.task_drag import drag_task
 from src.models import TaskStatus
 from src.ui.styles import DARK_THEME, LIGHT_THEME
+
+
+ARCHIVE_MIME = "application/x-stellar-archive-task"
+
+
+class TrashButton(QPushButton):
+    dropped = pyqtSignal(int)
+
+    def __init__(self, label):
+        super().__init__(label)
+        self.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+        self.setAcceptDrops(True)
+        self.setToolTip("拖入已停止或已完成的任务，点击查看或还原")
+
+    def dragEnterEvent(self, event):
+        if event.source() is self.window() and event.mimeData().hasFormat(ARCHIVE_MIME):
+            self.setDown(True)
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self.setDown(False)
+        event.accept()
+
+    def dropEvent(self, event):
+        self.setDown(False)
+        if event.source() is self.window() and event.mimeData().hasFormat(ARCHIVE_MIME):
+            key = int(bytes(event.mimeData().data(ARCHIVE_MIME)))
+            event.acceptProposedAction()
+            self.dropped.emit(key)
+
+
+class ArchiveRow(QFrame):
+    def __init__(self, task):
+        super().__init__()
+        self.task = task
+        self.origin = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("拖到上方回收站，或点击行尾的回收站按钮")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.origin = event.pos()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self.origin is not None and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.pos() - self.origin).manhattanLength() >= QApplication.startDragDistance()):
+            self.origin = None
+            drag_task(self, self.task, ARCHIVE_MIME)
+
+    def mouseReleaseEvent(self, event):
+        self.origin = None
+        super().mouseReleaseEvent(event)
 
 
 def ended_label(task):
@@ -55,12 +112,14 @@ class TaskArchive(QWidget):
             QLabel {{ background:transparent; color:{theme.text_primary}; font-size:14px; font-weight:600; }}
             QLabel#meta {{ color:{theme.text_secondary}; font-size:12px; font-weight:400; }}
             QPushButton {{ padding:5px 12px; font-size:13px; border-radius:6px; }}
+            QPushButton#trash:hover {{ background:{theme.border}; }}
             QPushButton::menu-indicator {{ image:none; width:0; }}
             QPushButton[flat="true"] {{ background:transparent; color:{theme.primary}; }}
             QPushButton[flat="true"]:hover {{ background:{theme.border}; }}
         """)
 
-    def refresh(self, status, categories, category, keywords, reload=False):
+    def refresh(self, status, categories, category, keywords, reload=False, keep_page=False):
+        limit = self.offset if keep_page and status == self.status and status else self.PAGE
         if status != self.status or reload:
             self.tasks = self.repo.archived(status) if status else []
             self.status = status
@@ -84,19 +143,20 @@ class TaskArchive(QWidget):
             self.matches.append(task)
         if not self.matches:
             label = QLabel("没有匹配的任务" if keywords or category is not None else
+                           "回收站为空" if status == TRASH else
                            "暂无已停止的任务" if status == TaskStatus.CANCELLED else "暂无已完成的任务")
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setMinimumHeight(96)
             self.rows.addWidget(label)
         self.more = QPushButton()
-        self.more.clicked.connect(self.load_more)
+        self.more.clicked.connect(lambda: self.load_more())
         self.offset = 0
-        self.load_more()
+        self.load_more(limit)
         return len(self.matches)
 
-    def load_more(self):
+    def load_more(self, count=PAGE):
         self.rows.removeWidget(self.more)
-        for task in self.matches[self.offset:self.offset + self.PAGE]:
+        for task in self.matches[self.offset:self.offset + max(self.PAGE, count)]:
             self.rows.addWidget(self.row(task))
             self.offset += 1
         self.rows.addWidget(self.more)
@@ -104,7 +164,8 @@ class TaskArchive(QWidget):
         self.more.setVisible(self.offset < len(self.matches))
 
     def row(self, task):
-        frame = QFrame()
+        trashed = self.status == TRASH
+        frame = QFrame() if trashed else ArchiveRow(task)
         frame.setObjectName("archiveRow")
         layout = QHBoxLayout(frame)
         layout.setContentsMargins(16, 9, 12, 9)
@@ -121,27 +182,46 @@ class TaskArchive(QWidget):
         meta.setWordWrap(True)
         text.addWidget(meta)
         layout.addLayout(text, 1)
-        when = QLabel(ended_label(task))
+        prefix = ("已完成  " if task.done else "已停止  ") if trashed else ""
+        when = QLabel(prefix + ended_label(task))
         when.setObjectName("meta")
         layout.addWidget(when)
         details = QPushButton("详情")
         details.setFlat(True)
         details.clicked.connect(lambda: self.details(task))
         layout.addWidget(details)
-        stopped = not task.done
-        primary = QPushButton("恢复" if stopped else "重新开始")
-        primary.setToolTip("恢复到当前任务，保持暂停" if stopped else "按原时长开始新一轮，重置清单勾选")
-        primary.clicked.connect(lambda: self.action.emit("restore" if stopped else "restart", task.id))
+        if trashed:
+            primary = QPushButton("还原")
+            primary.setToolTip("还原到已完成" if task.done else "还原到已停止")
+            primary.clicked.connect(lambda: self.action.emit("untrash", task.id))
+        else:
+            primary = QPushButton("重新开始" if task.done else "恢复")
+            primary.setToolTip("按原时长开始新一轮，重置清单勾选" if task.done else "恢复到当前任务，保持暂停")
+            primary.clicked.connect(lambda: self.action.emit("restart" if task.done else "restore", task.id))
         layout.addWidget(primary)
-        more = QPushButton("•••")
-        more.setFlat(True)
-        more.setAccessibleName("更多操作")
-        menu = QMenu(more)
-        if stopped:
+        if not trashed and not task.done:
+            more = QPushButton("•••")
+            more.setFlat(True)
+            more.setAccessibleName("更多操作")
+            menu = QMenu(more)
             menu.addAction("重新开始", lambda: self.action.emit("restart", task.id))
-        menu.addAction("删除任务…", lambda: self.action.emit("delete", task.id))
-        more.setMenu(menu)
-        layout.addWidget(more)
+            menu.addAction("移入回收站", lambda: self.action.emit("trash", task.id))
+            more.setMenu(menu)
+            layout.addWidget(more)
+        remove = QPushButton()
+        remove.setFlat(True)
+        if trashed:
+            remove.setText("永久删除…")
+            remove.clicked.connect(lambda: self.action.emit("delete", task.id))
+        else:
+            remove.setObjectName("trash")
+            remove.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+            remove.setAccessibleName("移入回收站")
+            remove.setToolTip("移入回收站，可撤销")
+            remove.clicked.connect(lambda: self.action.emit("trash", task.id))
+        layout.addWidget(remove)
+        for button in frame.findChildren(QPushButton):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         return frame
 
     def details(self, task):
