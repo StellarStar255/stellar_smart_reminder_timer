@@ -3,7 +3,8 @@
 from datetime import date, timedelta
 from html import escape
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QElapsedTimer, QEvent, QRect, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QStyle, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMenu,
     QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
@@ -44,13 +45,66 @@ class TrashButton(QPushButton):
             self.dropped.emit(key)
 
 
+class RowTrashButton(QPushButton):
+    """A theme-colored outline stays legible on both light and dark rows."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("trash")
+        self.setFixedSize(36, 28)
+        self.setAccessibleName("移入回收站")
+        self.setToolTip("移入回收站，可撤销")
+        size = self.sizePolicy()
+        size.setRetainSizeWhenHidden(True)
+        self.setSizePolicy(size)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(self.width() / 2, self.height() / 2)
+        color = QColor("#f44336") if self.underMouse() else self.palette().buttonText().color()
+        painter.setPen(QPen(color, 1.6,
+                            Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(-7, -5, 7, -5)
+        painter.drawLine(-2, -7, 2, -7)
+        painter.drawRoundedRect(-5, -5, 10, 12, 2, 2)
+        for x in (-2, 2):
+            painter.drawLine(x, -1, x, 4)
+
+
 class ArchiveRow(QFrame):
     def __init__(self, task):
         super().__init__()
         self.task = task
+        self.trash = RowTrashButton()
         self.origin = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip("拖到上方回收站，或点击行尾的回收站按钮")
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.trash.show()
+        QApplication.instance().installEventFilter(self)
+
+    def _hide_trash(self):
+        QApplication.instance().removeEventFilter(self)
+        self.trash.hide()
+
+    def leaveEvent(self, event):
+        self._hide_trash()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hide_trash()
+        super().hideEvent(event)
+
+    def eventFilter(self, obj, event):
+        # A row rebuilt under a stationary pointer may never receive Leave.
+        if (event.type() == QEvent.Type.Enter and isinstance(obj, QWidget)
+                and obj is not self and not self.isAncestorOf(obj)):
+            self._hide_trash()
+        return False
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -101,6 +155,8 @@ class TaskArchive(QWidget):
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.rows.setSpacing(8)
         self.status = None
+        self.last_removal = QElapsedTimer()
+        self.last_target = QRect()
         self.hide()
 
     def set_theme(self, dark):
@@ -112,7 +168,8 @@ class TaskArchive(QWidget):
             QLabel {{ background:transparent; color:{theme.text_primary}; font-size:14px; font-weight:600; }}
             QLabel#meta {{ color:{theme.text_secondary}; font-size:12px; font-weight:400; }}
             QPushButton {{ padding:5px 12px; font-size:13px; border-radius:6px; }}
-            QPushButton#trash:hover {{ background:{theme.border}; }}
+            QPushButton#trash {{ color:{theme.text_secondary}; padding:0; }}
+            QPushButton#trash:hover {{ background:rgba(255,60,50,32); }}
             QPushButton::menu-indicator {{ image:none; width:0; }}
             QPushButton[flat="true"] {{ background:transparent; color:{theme.primary}; }}
             QPushButton[flat="true"]:hover {{ background:{theme.border}; }}
@@ -123,6 +180,11 @@ class TaskArchive(QWidget):
         if status != self.status or reload:
             self.tasks = self.repo.archived(status) if status else []
             self.status = status
+        # Hiding the focused button would move focus down every remaining row
+        # and make QScrollArea follow it to the bottom during the rebuild.
+        focused = QApplication.focusWidget()
+        if focused is not None and self.isAncestorOf(focused):
+            focused.clearFocus()
         self.setVisible(bool(status))
         while self.rows.count():
             widget = self.rows.takeAt(0).widget()
@@ -162,6 +224,18 @@ class TaskArchive(QWidget):
         self.rows.addWidget(self.more)
         self.more.setText(f"显示更多（还有 {len(self.matches)-self.offset} 条）")
         self.more.setVisible(self.offset < len(self.matches))
+
+    def _trash_clicked(self, row):
+        # A refreshed list can place a different task under the second click.
+        button = row.trash
+        center = button.mapToGlobal(button.rect().center())
+        if (self.last_removal.isValid()
+                and self.last_removal.elapsed() < QApplication.doubleClickInterval()
+                and self.last_target.contains(center)):
+            return
+        self.last_target = QRect(button.mapToGlobal(button.rect().topLeft()), button.size())
+        self.last_removal.start()
+        self.action.emit("trash", row.task.id)
 
     def row(self, task):
         trashed = self.status == TRASH
@@ -208,18 +282,16 @@ class TaskArchive(QWidget):
             menu.addAction("移入回收站", lambda: self.action.emit("trash", task.id))
             more.setMenu(menu)
             layout.addWidget(more)
-        remove = QPushButton()
-        remove.setFlat(True)
         if trashed:
-            remove.setText("永久删除…")
+            remove = QPushButton("永久删除…")
             remove.clicked.connect(lambda: self.action.emit("delete", task.id))
         else:
-            remove.setObjectName("trash")
-            remove.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
-            remove.setAccessibleName("移入回收站")
-            remove.setToolTip("移入回收站，可撤销")
-            remove.clicked.connect(lambda: self.action.emit("trash", task.id))
+            remove = frame.trash
+            remove.clicked.connect(lambda: self._trash_clicked(frame))
+        remove.setFlat(True)
         layout.addWidget(remove)
+        if not trashed:
+            remove.hide()
         for button in frame.findChildren(QPushButton):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         return frame

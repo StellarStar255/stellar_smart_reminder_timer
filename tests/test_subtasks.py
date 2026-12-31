@@ -948,15 +948,26 @@ class TestSubtasks(unittest.TestCase):
         w = self.window()
         w.task_tabs[TaskStatus.CANCELLED].click()
         w.archive.more.click()
-        QTest.qWait(45)
         bar = w._main_scroll.verticalScrollBar()
+        # Cocoa can defer the scroll range update until a later layout pass.
+        for _ in range(50):
+            if bar.maximum() >= 1400:
+                break
+            QTest.qWait(20)
         bar.setValue(1400)
         scroll = bar.value()
-        self.assertGreater(scroll, 1000)
+        self.assertEqual(scroll, 1400)
         row = w.archive.rows.itemAt(25).widget()
         key = w.archive.matches[25].id
-        row.findChild(QPushButton, "trash").click()
-        QTest.qWait(45)
+        button = row.findChild(QPushButton, "trash")
+        for _ in range(20):
+            QTest.mouseMove(row, row.rect().center())
+            QTest.qWait(20)
+            if button.isVisible():
+                break
+        self.assertTrue(button.isVisible())
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        QTest.qWait(150)
         self.assertEqual((bar.value(), w.archive.offset), (scroll, 40))
         self.assertEqual([t.id for t in self.repo.archived(TRASH)], [key])
         w.board.toast.click()
@@ -1009,3 +1020,68 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(w.stats_engine.get_today_stats().completed_tasks, 1)
         with self.assertRaises(ValueError):
             self.repo.set_trashed(2, True)
+
+    def test_archive_trash_hover_color_and_stable_layout(self):
+        w = self.window()
+        w.raise_()
+        w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(w, 2000))
+        w._on_card_stop(1)
+        w.board.complete(w.board.roots()[0], True)
+        w._on_card_stop(2)
+
+        def hover(widget):
+            for _ in range(10):
+                QTest.mouseMove(widget, widget.rect().center())
+                QTest.qWait(25)
+                if widget.underMouse():
+                    break
+            self.assertTrue(widget.underMouse())
+
+        for status in (TaskStatus.CANCELLED, TaskStatus.COMPLETED):
+            w.task_tabs[status].click()
+            QTest.qWait(50)
+            hover(w.task_search_input)
+            row = w.archive.rows.itemAt(0).widget()
+            button = row.findChild(QPushButton, "trash")
+            self.assertFalse(button.isVisible())
+            details = next(b for b in row.findChildren(QPushButton) if b.text() == "详情")
+            before = row.geometry(), details.geometry()
+            for _ in range(2):
+                hover(details)
+                self.assertTrue(button.isVisible())
+                hover(button)
+                image = button.grab().toImage()
+                self.assertTrue(any(image.pixelColor(x, y).red() - image.pixelColor(x, y).green() > 100
+                                    for y in range(image.height()) for x in range(image.width())))
+                self.assertEqual((row.geometry(), details.geometry()), before)
+                hover(w.task_search_input)
+                self.assertFalse(button.isVisible())
+                self.assertEqual((row.geometry(), details.geometry()), before)
+                w._toggle_theme()
+
+    def test_archive_trash_double_click_does_not_delete_next_row(self):
+        w = self.window()
+        w._on_card_stop(1)
+        w._on_card_stop(2)
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        QTest.qWait(50)
+
+        def click_first():
+            row = w.archive.rows.itemAt(0).widget()
+            button = row.findChild(QPushButton, "trash")
+            QTest.mouseMove(row, row.rect().center())
+            QTest.qWait(25)
+            QTest.mouseMove(button, button.rect().center())
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            QTest.qWait(30)
+
+        click_first()
+        click_first()
+        self.assertEqual([t.id for t in self.repo.archived(TRASH)], [2])
+        self.assertEqual([t.id for t in w.archive.matches], [1])
+        QTest.qWait(QApplication.doubleClickInterval() + 10)
+        click_first()
+        self.assertEqual([t.id for t in self.repo.archived(TRASH)], [1, 2])
+        w.board.toast.click()
+        self.assertEqual([t.id for t in w.archive.matches], [1])
