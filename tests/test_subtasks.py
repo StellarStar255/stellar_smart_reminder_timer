@@ -921,3 +921,20 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(w.board.roots()[0].name, "星座观测 24")
         self.assertEqual(w.timer_engine.running_count, 1)
         self.assertEqual(len(self.repo.archived(TaskStatus.CANCELLED)), 25)
+
+    def test_archive_order_write_failure_rolls_back_restore_and_restart(self):
+        w = self.window()
+        w._on_card_stop(1)
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        self.db.execute("""CREATE TRIGGER block_reorder BEFORE UPDATE OF display_order ON tasks
+                           WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+        for action in ("restore", "restart"):
+            w._archive_action(action, 1)
+            self.assertEqual([t.id for t in self.repo.get_active()], [2])
+            self.assertEqual(list(w._timer_cards), [2])
+            self.assertEqual(w.timer_engine.running_count, 0)
+            self.assertEqual(self.repo.archived_task(1).elapsed_seconds, 17)
+            self.assertFalse(self.db.connection.in_transaction)
+        self.db.execute("DROP TRIGGER block_reorder")
+        w._archive_action("restore", 1)
+        self.assertEqual(w.board.roots(), self.repo.get_active())

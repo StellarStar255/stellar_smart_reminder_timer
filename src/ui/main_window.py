@@ -970,7 +970,8 @@ class MainWindow(QMainWindow):
             if action == "restart":
                 task = self.task_manager.restart_archived(key)
             else:
-                task = self.task_manager.restore_task(key, running=action == "undo_running")
+                task = self.task_manager.restore_task(
+                    key, running=action == "undo_running", position=original_index or 0)
         except (ValueError, sqlite3.Error) as error:
             self.board.message(str(error) if isinstance(error, ValueError) else "操作失败，请重试")
             return
@@ -979,7 +980,6 @@ class MainWindow(QMainWindow):
         roots = [root for root in self.board.roots() if root.id not in attached]
         roots.insert(original_index or 0, task)
         self._rebuild_timer_cards(roots)
-        self._save_card_order()
         self._select_tasks(None)
         if self._timer_cards[task.id].isHidden():
             self.task_search_input.clear()

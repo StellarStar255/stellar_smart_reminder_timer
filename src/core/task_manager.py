@@ -109,7 +109,7 @@ class TaskManager(QObject):
         self.task_updated.emit(task)
         return released
 
-    def restore_task(self, key, running=False):
+    def restore_task(self, key, running=False, position=0):
         task = self.task_repo.archived_task(key)
         if task.status != TaskStatus.CANCELLED:
             raise ValueError("已完成的任务可以重新开始")
@@ -135,20 +135,36 @@ class TaskManager(QObject):
                 self.task_repo.write(copy)
                 changes.append((item, copy))
             self.db.execute("DELETE FROM released_branches WHERE owner=?", (key,))
+            order = self._stage_position(task, position)
         for item, copy in changes:
             if copy.checklist_only:
                 self.timer_engine.remove_task(item.id)
             vars(item).update(vars(copy))
             task.subtasks.append(item)
         task.subtasks.sort(key=lambda t: (t.display_order, t.id))
-        self._activate_archived(task)
+        self._activate_archived(task, order)
         return task
 
-    def _activate_archived(self, task):
+    def _stage_position(self, task, position):
+        """Place the restored root in the same transaction as its state and children."""
+        keys = [row[0] for row in self.db.execute("""
+            SELECT id FROM tasks WHERE parent_id IS NULL AND id != ?
+              AND (status IN ('running','paused') OR pinned)
+            ORDER BY display_order,id""", (task.id,))]
+        keys.insert(position, task.id)
+        order = list(enumerate(keys))
+        self.db.executemany("UPDATE tasks SET display_order=? WHERE id=?", order)
+        return order
+
+    def _activate_archived(self, task, order):
         # The intended state has already committed. Start the live clock only now.
         running = task.status == TaskStatus.RUNNING
         task.status = TaskStatus.PAUSED
         self.timer_engine.add_task(task)
+        for index, key in order:
+            root = self.timer_engine.get_task(key)
+            if root:
+                root.display_order = index
         if running:
             self.timer_engine.start(task.id)
 
@@ -166,8 +182,11 @@ class TaskManager(QObject):
                     clone.notes = child.notes
                     target.subtasks.append(clone)
                     stack.append((child, clone))
-        self.task_repo.create(task)
-        self._activate_archived(task)
+        with self.db.connection:
+            self.task_repo.write(task)
+            self.task_repo.write_descendants(task)
+            order = self._stage_position(task, 0)
+        self._activate_archived(task, order)
         return task
 
     def toggle_task(self, task_id: int):
