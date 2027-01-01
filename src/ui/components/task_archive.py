@@ -54,9 +54,24 @@ class RowTrashButton(QPushButton):
         self.setFixedSize(36, 28)
         self.setAccessibleName("移入回收站")
         self.setToolTip("移入回收站，可撤销")
-        size = self.sizePolicy()
-        size.setRetainSizeWhenHidden(True)
-        self.setSizePolicy(size)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        QApplication.instance().installEventFilter(self)
+
+    def leaveEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        super().hideEvent(event)
+
+    def eventFilter(self, obj, event):
+        # A replacement button under the pointer can miss its first Leave.
+        if event.type() == QEvent.Type.Enter and isinstance(obj, QWidget) and obj is not self:
+            QApplication.sendEvent(self, QEvent(QEvent.Type.Leave))
+        return False
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -81,30 +96,6 @@ class ArchiveRow(QFrame):
         self.origin = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip("拖到上方回收站，或点击行尾的回收站按钮")
-
-    def enterEvent(self, event):
-        super().enterEvent(event)
-        self.trash.show()
-        QApplication.instance().installEventFilter(self)
-
-    def _hide_trash(self):
-        QApplication.instance().removeEventFilter(self)
-        self.trash.hide()
-
-    def leaveEvent(self, event):
-        self._hide_trash()
-        super().leaveEvent(event)
-
-    def hideEvent(self, event):
-        self._hide_trash()
-        super().hideEvent(event)
-
-    def eventFilter(self, obj, event):
-        # A row rebuilt under a stationary pointer may never receive Leave.
-        if (event.type() == QEvent.Type.Enter and isinstance(obj, QWidget)
-                and obj is not self and not self.isAncestorOf(obj)):
-            self._hide_trash()
-        return False
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -168,7 +159,7 @@ class TaskArchive(QWidget):
             QLabel {{ background:transparent; color:{theme.text_primary}; font-size:14px; font-weight:600; }}
             QLabel#meta {{ color:{theme.text_secondary}; font-size:12px; font-weight:400; }}
             QPushButton {{ padding:5px 12px; font-size:13px; border-radius:6px; }}
-            QPushButton#trash {{ color:{theme.text_secondary}; padding:0; }}
+            QPushButton#trash {{ color:#8e8e93; padding:0; }}
             QPushButton#trash:hover {{ background:rgba(255,60,50,32); }}
             QPushButton::menu-indicator {{ image:none; width:0; }}
             QPushButton[flat="true"] {{ background:transparent; color:{theme.primary}; }}
@@ -290,8 +281,6 @@ class TaskArchive(QWidget):
             remove.clicked.connect(lambda: self._trash_clicked(frame))
         remove.setFlat(True)
         layout.addWidget(remove)
-        if not trashed:
-            remove.hide()
         for button in frame.findChildren(QPushButton):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         return frame

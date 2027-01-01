@@ -1038,26 +1038,32 @@ class TestSubtasks(unittest.TestCase):
                     break
             self.assertTrue(widget.underMouse())
 
+        def has_red_icon(button):
+            image = button.grab().toImage()
+            return any(image.pixelColor(x, y).red() - image.pixelColor(x, y).green() > 100
+                       for y in range(image.height()) for x in range(image.width()))
+
         for status in (TaskStatus.CANCELLED, TaskStatus.COMPLETED):
             w.task_tabs[status].click()
             QTest.qWait(50)
             hover(w.task_search_input)
             row = w.archive.rows.itemAt(0).widget()
             button = row.findChild(QPushButton, "trash")
-            self.assertFalse(button.isVisible())
+            self.assertTrue(button.isVisible())
             details = next(b for b in row.findChildren(QPushButton) if b.text() == "详情")
             before = row.geometry(), details.geometry()
             for _ in range(2):
                 hover(details)
                 self.assertTrue(button.isVisible())
+                self.assertFalse(has_red_icon(button))
+                self.assertEqual(button.palette().buttonText().color().name(), "#8e8e93")
                 hover(button)
-                image = button.grab().toImage()
-                self.assertTrue(any(image.pixelColor(x, y).red() - image.pixelColor(x, y).green() > 100
-                                    for y in range(image.height()) for x in range(image.width())))
+                self.assertTrue(has_red_icon(button))
                 self.assertEqual((row.geometry(), details.geometry()), before)
                 hover(w.task_search_input)
-                self.assertFalse(button.isVisible())
+                self.assertTrue(button.isVisible())
                 self.assertEqual((row.geometry(), details.geometry()), before)
+                self.assertFalse(has_red_icon(button))
                 w._toggle_theme()
 
     def test_archive_trash_double_click_does_not_delete_next_row(self):

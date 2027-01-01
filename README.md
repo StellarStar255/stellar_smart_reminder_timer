@@ -6,7 +6,7 @@ A smart task timer and reminder app for macOS.
 
 - **Preset Timers** - Quick-start with preset time cards, or create custom timers
 - **Subtasks** - Hover over a timer to reveal the checklist button, press Enter to add each step, and check off items without changing the countdown. Search matches both timers and their steps.
-- **Task History** - Search stopped or completed tasks by name, subtask, and category. Undo a stop within five seconds, restore a paused timer with its checklist, or start a fresh interval. Drag a history entry onto Trash or hover over its row and click the bin icon. Undo immediately or restore from Trash later. Permanently deleting an entry keeps recorded focus statistics.
+- **Task History** - Search stopped or completed tasks by name, subtask, and category. Undo a stop within five seconds, restore a paused timer with its checklist, or start a fresh interval. Drag a history entry onto Trash or click the bin icon at the end of its row. Undo immediately or restore from Trash later. Permanently deleting an entry keeps recorded focus statistics.
 - **Scheduled Reminders** - Fire at a specific date and time, with daily / weekday / weekly / monthly repeats
 - **Category Management** - Organize tasks by categories (study, work, exercise, etc.)
 - **Statistics Dashboard** - View time distribution charts and task analytics
