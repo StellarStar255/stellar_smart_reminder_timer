@@ -146,6 +146,7 @@ class TaskArchive(QWidget):
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.rows.setSpacing(8)
         self.status = None
+        self.page_limit = self.PAGE
         self.last_removal = QElapsedTimer()
         self.last_target = QRect()
         self.hide()
@@ -167,7 +168,9 @@ class TaskArchive(QWidget):
         """)
 
     def refresh(self, status, categories, category, keywords, reload=False, keep_page=False):
-        limit = self.offset if keep_page and status == self.status and status else self.PAGE
+        # Preserve the requested page capacity even when the last row is removed.
+        if not keep_page or status != self.status:
+            self.page_limit = self.PAGE
         if status != self.status or reload:
             self.tasks = self.repo.archived(status) if status else []
             self.status = status
@@ -202,14 +205,18 @@ class TaskArchive(QWidget):
             label.setMinimumHeight(96)
             self.rows.addWidget(label)
         self.more = QPushButton()
-        self.more.clicked.connect(lambda: self.load_more())
+        self.more.clicked.connect(self.load_more)
         self.offset = 0
-        self.load_more(limit)
+        self._render_to_limit()
         return len(self.matches)
 
-    def load_more(self, count=PAGE):
+    def load_more(self):
+        self.page_limit += self.PAGE
+        self._render_to_limit()
+
+    def _render_to_limit(self):
         self.rows.removeWidget(self.more)
-        for task in self.matches[self.offset:self.offset + max(self.PAGE, count)]:
+        for task in self.matches[self.offset:self.page_limit]:
             self.rows.addWidget(self.row(task))
             self.offset += 1
         self.rows.addWidget(self.more)

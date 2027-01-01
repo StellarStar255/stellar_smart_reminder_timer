@@ -1091,3 +1091,21 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual([t.id for t in self.repo.archived(TRASH)], [1, 2])
         w.board.toast.click()
         self.assertEqual([t.id for t in w.archive.matches], [1])
+
+    def test_undo_trash_restores_last_partial_page(self):
+        for i in range(41):
+            self.repo.create(Task(f"林地观测 {i}", 300, 1, status=TaskStatus.CANCELLED))
+        w = self.window()
+        archive = w.archive
+        w.task_tabs[TaskStatus.CANCELLED].click()
+        archive.more.click()
+        archive.more.click()
+        last = archive.matches[-1]
+        archive.rows.itemAt(40).widget().trash.click()
+        self.assertEqual(archive.offset, 40)
+        w.board.toast.click()
+        self.assertEqual(archive.offset, 41)
+        self.assertEqual(archive.rows.itemAt(40).widget().task.id, last.id)
+        self.assertTrue(archive.more.isHidden())
+        w.task_search_input.setText("林地")
+        self.assertEqual(archive.offset, 20)
